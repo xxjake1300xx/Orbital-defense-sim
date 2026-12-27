@@ -11,7 +11,11 @@ function bootstrap(): void {
   }
 
   const engine = new SimulationEngine();
-  const scene = new OrbitalScene(viewportRoot);
+  const scene = new OrbitalScene(viewportRoot, {
+    onGlobeClickLaunch: (latDeg, lonDeg) => {
+      engine.launchFromClick(latDeg, lonDeg);
+    },
+  });
 
   let isPlaying = true;
   let timeScale = 1.0;
@@ -29,6 +33,21 @@ function bootstrap(): void {
     },
     onVisibilityChange: (vis) => {
       scene.applyVisibility(vis);
+    },
+    onLaunchRandom: () => {
+      engine.launchRandomMissile();
+    },
+    onToggleClickLaunch: (enabled) => {
+      scene.setClickToLaunchMode(enabled);
+    },
+    onToggleAutoLaunch: (enabled) => {
+      engine.config.autoLaunch = enabled;
+    },
+    onToggleManeuver: (enabled) => {
+      engine.config.enableManeuver = enabled;
+    },
+    onToggleDecoys: (enabled) => {
+      engine.config.enableDecoys = enabled;
     },
   });
 
