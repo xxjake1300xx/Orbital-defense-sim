@@ -6,8 +6,17 @@ import {
   MIN_SATELLITE_COUNT,
   MIN_TIME_DILATION,
 } from '../sim/constants.ts';
+import { circularOrbitalPeriodS, circularOrbitalSpeedMps } from '../sim/constellation.ts';
+import { eciToLla } from '../sim/coords.ts';
 import type { SimulationEngine } from '../sim/engine.ts';
+import type { CommsLogEntry, MissileGroundTruth, SatelliteState, TrackBelief } from '../sim/interfaces.ts';
+import { lengthVec3 } from '../sim/math.ts';
 import type { RenderVisibilityOptions } from '../render/scene.ts';
+
+export type SelectedEntityRef = {
+  type: 'satellite' | 'missile' | 'track';
+  id: string;
+} | null;
 
 export interface HudCallbacks {
   onTogglePlay: () => void;
@@ -19,6 +28,7 @@ export interface HudCallbacks {
   onToggleAutoLaunch: (enabled: boolean) => void;
   onToggleManeuver: (enabled: boolean) => void;
   onToggleDecoys: (enabled: boolean) => void;
+  onSelectEntity: (selection: SelectedEntityRef) => void;
 }
 
 function formatSimClock(simTimeS: number): string {
@@ -31,22 +41,57 @@ function formatSimClock(simTimeS: number): string {
     .padStart(2, '0')}`;
 }
 
+function formatLatLon(latDeg: number, lonDeg: number): string {
+  const latDir = latDeg >= 0 ? 'N' : 'S';
+  const lonDir = lonDeg >= 0 ? 'E' : 'W';
+  return `${Math.abs(latDeg).toFixed(2)}°${latDir}, ${Math.abs(lonDeg).toFixed(2)}°${lonDir}`;
+}
+
+function formatMeters(m: number): string {
+  if (!Number.isFinite(m)) return '—';
+  if (m >= 10_000) return `${(m / 1000).toFixed(2)} km`;
+  return `${Math.round(m)} m`;
+}
+
+function escapeHtml(text: string): string {
+  return text
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;');
+}
+
 /**
- * Milestone 2 HUD shell with quick launch controls, click-to-launch toggle,
- * auto-launch, and realism modifiers (maneuver/decoys).
+ * Glass Box Tactical HUD:
+ * - Top bar: clock, active threats, tracked threats, OISL links, FPS, playback & launch controls
+ * - Left collapsible drawer: Walker Delta constellation parameters, visual layers, threat modifiers
+ * - Right collapsible drawer: Clickable Telemetry Inspector + timestamped Live Comms & Mesh Feed
  */
 export class TacticalHud {
+  private readonly callbacks: HudCallbacks;
+
   private readonly clockEl: HTMLElement;
   private readonly threatsEl: HTMLElement;
+  private readonly trackedEl: HTMLElement;
+  private readonly oislLinksEl: HTMLElement;
   private readonly fpsEl: HTMLElement;
   private readonly walkerSummaryEl: HTMLElement;
+  private readonly orbitalMetaEl: HTMLElement;
   private readonly playBtn: HTMLButtonElement;
   private readonly clickLaunchBtn: HTMLButtonElement;
+  private readonly modeBannerEl: HTMLElement;
   private readonly timeScaleLabel: HTMLElement;
+  private readonly timeSlider: HTMLInputElement;
   private readonly satCountVal: HTMLElement;
   private readonly altVal: HTMLElement;
+  private readonly inspectorBodyEl: HTMLElement;
+  private readonly commsFeedEl: HTMLElement;
+  private readonly commsCountEl: HTMLElement;
 
   private clickLaunchActive = false;
+  private selected: SelectedEntityRef = null;
+  private lastRenderedLogId: string | null = null;
+  private lastRenderedLogCount = -1;
 
   private readonly visibility: RenderVisibilityOptions = {
     showOrbits: true,
@@ -57,7 +102,10 @@ export class TacticalHud {
   };
 
   constructor(root: HTMLElement, engine: SimulationEngine, callbacks: HudCallbacks) {
+    this.callbacks = callbacks;
     const walker = engine.config.walkerDelta;
+    const initSpeedKms = circularOrbitalSpeedMps(walker.altitudeKm * 1000) / 1000;
+    const initPeriodMin = circularOrbitalPeriodS(walker.altitudeKm * 1000) / 60;
 
     root.innerHTML = `
       <header class="hud-topbar" role="banner">
@@ -76,14 +124,22 @@ export class TacticalHud {
             <span class="hud-metric-value crimson" id="hud-threats">0</span>
           </div>
           <div class="hud-metric">
+            <span class="hud-metric-label">TRACKED</span>
+            <span class="hud-metric-value emerald" id="hud-tracked">0</span>
+          </div>
+          <div class="hud-metric">
+            <span class="hud-metric-label">OISL</span>
+            <span class="hud-metric-value cyan" id="hud-oisl-links">0</span>
+          </div>
+          <div class="hud-metric">
             <span class="hud-metric-label">FPS</span>
             <span class="hud-metric-value emerald" id="hud-fps">60</span>
           </div>
         </div>
 
         <div class="hud-controls-row">
-          <button id="btn-launch-random" class="hud-btn danger" type="button">+ LAUNCH RANDOM</button>
-          <button id="btn-click-launch" class="hud-btn" type="button">CLICK-TO-LAUNCH</button>
+          <button id="btn-launch-random" class="hud-btn danger" type="button">+ LAUNCH</button>
+          <button id="btn-click-launch" class="hud-btn" type="button">CLICK-LAUNCH</button>
           <button id="btn-play-pause" class="hud-btn primary" type="button">PAUSE</button>
           <div class="hud-time-control">
             <input
@@ -104,19 +160,23 @@ export class TacticalHud {
         CONTROLS &rsaquo;
       </button>
 
-      <aside id="left-drawer" class="hud-drawer left" aria-label="Constellation Controls">
+      <aside id="left-drawer" class="hud-drawer left" aria-label="Constellation and Layer Controls">
         <div class="hud-drawer-header">
-          <span class="hud-drawer-title">System Controls</span>
-          <button id="btn-close-left-drawer" class="hud-collapse-btn" type="button" title="Collapse panel">&lsaquo;</button>
+          <span class="hud-drawer-title">Constellation</span>
+          <button id="btn-close-left-drawer" class="hud-collapse-btn" type="button" title="Collapse controls">&lsaquo;</button>
         </div>
         <div class="hud-drawer-body">
           <div class="hud-meta-pill">
-            <span>WALKER DELTA</span>
-            <span id="walker-summary">${walker.satelliteCount}/${walker.planes}/${walker.phasing} @ ${walker.inclinationDeg}&deg;</span>
+            <span>WALKER</span>
+            <strong id="walker-summary">${walker.satelliteCount}/${walker.planes}/${walker.phasing} @ ${walker.inclinationDeg}&deg;</strong>
+          </div>
+          <div class="hud-meta-pill">
+            <span>ORBIT</span>
+            <span id="orbital-meta">${initSpeedKms.toFixed(2)} km/s &middot; ${initPeriodMin.toFixed(0)}m</span>
           </div>
 
           <section class="hud-section">
-            <div class="hud-section-label">Constellation</div>
+            <div class="hud-section-label">Space Segment</div>
             <div class="hud-slider-group">
               <div class="hud-slider-row">
                 <label for="slider-sat-count">Satellites</label>
@@ -149,9 +209,33 @@ export class TacticalHud {
           </section>
 
           <section class="hud-section">
-            <div class="hud-section-label">Threat Profile</div>
+            <div class="hud-section-label">Tactical Layers</div>
             <label class="hud-toggle-row">
-              <span>Auto-Launch Threats</span>
+              <span>Orbital Paths</span>
+              <input id="toggle-orbits" type="checkbox" checked />
+            </label>
+            <label class="hud-toggle-row">
+              <span>Sensor Cones</span>
+              <input id="toggle-cones" type="checkbox" />
+            </label>
+            <label class="hud-toggle-row">
+              <span>OISL Laser Mesh</span>
+              <input id="toggle-oisl" type="checkbox" checked />
+            </label>
+            <label class="hud-toggle-row">
+              <span>Show Ground Truth</span>
+              <input id="toggle-ground-truth" type="checkbox" checked />
+            </label>
+            <label class="hud-toggle-row">
+              <span>EKF 1&sigma; Spheres</span>
+              <input id="toggle-uncertainty" type="checkbox" checked />
+            </label>
+          </section>
+
+          <section class="hud-section">
+            <div class="hud-section-label">Threat Modifiers</div>
+            <label class="hud-toggle-row">
+              <span>Auto-Launch</span>
               <input id="toggle-auto-launch" type="checkbox" />
             </label>
             <label class="hud-toggle-row">
@@ -159,55 +243,85 @@ export class TacticalHud {
               <input id="toggle-maneuver" type="checkbox" />
             </label>
             <label class="hud-toggle-row">
-              <span>Deploy Decoys (x2)</span>
+              <span>Deploy Decoys (&times;2)</span>
               <input id="toggle-decoys" type="checkbox" />
-            </label>
-          </section>
-
-          <section class="hud-section">
-            <div class="hud-section-label">Visual Layers</div>
-            <label class="hud-toggle-row">
-              <span>Orbital Paths</span>
-              <input id="toggle-orbits" type="checkbox" checked />
-            </label>
-            <label class="hud-toggle-row">
-              <span>Horizon Sensor Cones</span>
-              <input id="toggle-cones" type="checkbox" />
-            </label>
-            <label class="hud-toggle-row">
-              <span>Ground Truth Missiles</span>
-              <input id="toggle-ground-truth" type="checkbox" checked />
             </label>
           </section>
         </div>
       </aside>
+
+      <button id="btn-open-right-drawer" class="hud-reopen-tab right" type="button" style="display: none;">
+        &lsaquo; TELEMETRY
+      </button>
+
+      <aside id="right-drawer" class="hud-drawer right" aria-label="Telemetry Inspector and Comms Feed">
+        <div class="hud-drawer-header">
+          <span class="hud-drawer-title">Telemetry &amp; Mesh</span>
+          <button id="btn-close-right-drawer" class="hud-collapse-btn" type="button" title="Collapse telemetry">&rsaquo;</button>
+        </div>
+        <div class="hud-drawer-body">
+          <section class="hud-section">
+            <div class="hud-section-label">
+              <span>Telemetry Inspector</span>
+            </div>
+            <div id="inspector-body"></div>
+          </section>
+
+          <section class="hud-section">
+            <div class="hud-section-label">
+              <span>OISL Comms Feed</span>
+              <span id="comms-count">0</span>
+            </div>
+            <div id="comms-feed" class="comms-feed" role="log" aria-live="polite"></div>
+          </section>
+        </div>
+      </aside>
+
+      <div id="hud-mode-banner" class="hud-mode-banner" role="status">
+        CLICK-TO-LAUNCH ARMED &middot; Click anywhere on the globe to launch &middot; ESC to exit
+      </div>
     `;
 
     this.clockEl = root.querySelector('#hud-sim-clock')!;
     this.threatsEl = root.querySelector('#hud-threats')!;
+    this.trackedEl = root.querySelector('#hud-tracked')!;
+    this.oislLinksEl = root.querySelector('#hud-oisl-links')!;
     this.fpsEl = root.querySelector('#hud-fps')!;
     this.walkerSummaryEl = root.querySelector('#walker-summary')!;
+    this.orbitalMetaEl = root.querySelector('#orbital-meta')!;
     this.playBtn = root.querySelector('#btn-play-pause')!;
     this.clickLaunchBtn = root.querySelector('#btn-click-launch')!;
+    this.modeBannerEl = root.querySelector('#hud-mode-banner')!;
     this.timeScaleLabel = root.querySelector('#label-time-scale')!;
+    this.timeSlider = root.querySelector<HTMLInputElement>('#slider-time-scale')!;
     this.satCountVal = root.querySelector('#val-sat-count')!;
     this.altVal = root.querySelector('#val-altitude')!;
+    this.inspectorBodyEl = root.querySelector('#inspector-body')!;
+    this.commsFeedEl = root.querySelector('#comms-feed')!;
+    this.commsCountEl = root.querySelector('#comms-count')!;
 
+    this.bindControls(root, engine);
+  }
+
+  private bindControls(root: HTMLElement, engine: SimulationEngine): void {
     const launchRandomBtn = root.querySelector<HTMLButtonElement>('#btn-launch-random')!;
-    const timeSlider = root.querySelector<HTMLInputElement>('#slider-time-scale')!;
     const satSlider = root.querySelector<HTMLInputElement>('#slider-sat-count')!;
     const altSlider = root.querySelector<HTMLInputElement>('#slider-altitude')!;
+
+    const toggleOrbits = root.querySelector<HTMLInputElement>('#toggle-orbits')!;
+    const toggleCones = root.querySelector<HTMLInputElement>('#toggle-cones')!;
+    const toggleOisl = root.querySelector<HTMLInputElement>('#toggle-oisl')!;
+    const toggleTruth = root.querySelector<HTMLInputElement>('#toggle-ground-truth')!;
+    const toggleUncertainty = root.querySelector<HTMLInputElement>('#toggle-uncertainty')!;
+
     const toggleAutoLaunch = root.querySelector<HTMLInputElement>('#toggle-auto-launch')!;
     const toggleManeuver = root.querySelector<HTMLInputElement>('#toggle-maneuver')!;
     const toggleDecoys = root.querySelector<HTMLInputElement>('#toggle-decoys')!;
-    const toggleOrbits = root.querySelector<HTMLInputElement>('#toggle-orbits')!;
-    const toggleCones = root.querySelector<HTMLInputElement>('#toggle-cones')!;
-    const toggleTruth = root.querySelector<HTMLInputElement>('#toggle-ground-truth')!;
 
+    // Left drawer collapse/reopen
     const leftDrawer = root.querySelector<HTMLElement>('#left-drawer')!;
     const closeLeftBtn = root.querySelector<HTMLButtonElement>('#btn-close-left-drawer')!;
     const openLeftBtn = root.querySelector<HTMLButtonElement>('#btn-open-left-drawer')!;
-
     closeLeftBtn.addEventListener('click', () => {
       leftDrawer.classList.add('collapsed');
       openLeftBtn.style.display = 'block';
@@ -217,22 +331,31 @@ export class TacticalHud {
       openLeftBtn.style.display = 'none';
     });
 
-    this.playBtn.addEventListener('click', () => callbacks.onTogglePlay());
-    launchRandomBtn.addEventListener('click', () => callbacks.onLaunchRandom());
-
-    this.clickLaunchBtn.addEventListener('click', () => {
-      this.clickLaunchActive = !this.clickLaunchActive;
-      this.clickLaunchBtn.classList.toggle('active', this.clickLaunchActive);
-      this.clickLaunchBtn.textContent = this.clickLaunchActive
-        ? 'CLICK GLOBE TO LAUNCH'
-        : 'CLICK-TO-LAUNCH';
-      callbacks.onToggleClickLaunch(this.clickLaunchActive);
+    // Right drawer collapse/reopen
+    const rightDrawer = root.querySelector<HTMLElement>('#right-drawer')!;
+    const closeRightBtn = root.querySelector<HTMLButtonElement>('#btn-close-right-drawer')!;
+    const openRightBtn = root.querySelector<HTMLButtonElement>('#btn-open-right-drawer')!;
+    closeRightBtn.addEventListener('click', () => {
+      rightDrawer.classList.add('collapsed');
+      openRightBtn.style.display = 'block';
+    });
+    openRightBtn.addEventListener('click', () => {
+      rightDrawer.classList.remove('collapsed');
+      openRightBtn.style.display = 'none';
     });
 
-    timeSlider.addEventListener('input', () => {
-      const val = parseFloat(timeSlider.value);
+    // Playback & Launch controls
+    this.playBtn.addEventListener('click', () => this.callbacks.onTogglePlay());
+    launchRandomBtn.addEventListener('click', () => this.callbacks.onLaunchRandom());
+
+    this.clickLaunchBtn.addEventListener('click', () => {
+      this.setClickToLaunchMode(!this.clickLaunchActive);
+    });
+
+    this.timeSlider.addEventListener('input', () => {
+      const val = parseFloat(this.timeSlider.value);
       this.timeScaleLabel.textContent = `${val.toFixed(1)}x`;
-      callbacks.onTimeScaleChange(val);
+      this.callbacks.onTimeScaleChange(val);
     });
 
     const emitConstellation = () => {
@@ -240,36 +363,87 @@ export class TacticalHud {
       const altKm = parseInt(altSlider.value, 10);
       this.satCountVal.textContent = `${count}`;
       this.altVal.textContent = `${altKm} km`;
-      callbacks.onConstellationChange(count, altKm);
+      this.callbacks.onConstellationChange(count, altKm);
       const w = engine.config.walkerDelta;
+      const vKms = circularOrbitalSpeedMps(w.altitudeKm * 1000) / 1000;
+      const periodMin = circularOrbitalPeriodS(w.altitudeKm * 1000) / 60;
       this.walkerSummaryEl.textContent = `${w.satelliteCount}/${w.planes}/${w.phasing} @ ${w.inclinationDeg}°`;
+      this.orbitalMetaEl.textContent = `${vKms.toFixed(2)} km/s · ${periodMin.toFixed(0)}m`;
     };
-
     satSlider.addEventListener('input', emitConstellation);
     altSlider.addEventListener('input', emitConstellation);
 
-    toggleAutoLaunch.addEventListener('change', () =>
-      callbacks.onToggleAutoLaunch(toggleAutoLaunch.checked),
-    );
-    toggleManeuver.addEventListener('change', () =>
-      callbacks.onToggleManeuver(toggleManeuver.checked),
-    );
-    toggleDecoys.addEventListener('change', () =>
-      callbacks.onToggleDecoys(toggleDecoys.checked),
-    );
-
+    // Layer toggles
+    const emitVis = () => this.callbacks.onVisibilityChange({ ...this.visibility });
     toggleOrbits.addEventListener('change', () => {
       this.visibility.showOrbits = toggleOrbits.checked;
-      callbacks.onVisibilityChange({ ...this.visibility });
+      emitVis();
     });
     toggleCones.addEventListener('change', () => {
       this.visibility.showCones = toggleCones.checked;
-      callbacks.onVisibilityChange({ ...this.visibility });
+      emitVis();
+    });
+    toggleOisl.addEventListener('change', () => {
+      this.visibility.showOislMesh = toggleOisl.checked;
+      emitVis();
     });
     toggleTruth.addEventListener('change', () => {
       this.visibility.showGroundTruth = toggleTruth.checked;
-      callbacks.onVisibilityChange({ ...this.visibility });
+      emitVis();
     });
+    toggleUncertainty.addEventListener('change', () => {
+      this.visibility.showUncertaintySpheres = toggleUncertainty.checked;
+      emitVis();
+    });
+
+    // Threat modifiers
+    toggleAutoLaunch.addEventListener('change', () =>
+      this.callbacks.onToggleAutoLaunch(toggleAutoLaunch.checked),
+    );
+    toggleManeuver.addEventListener('change', () =>
+      this.callbacks.onToggleManeuver(toggleManeuver.checked),
+    );
+    toggleDecoys.addEventListener('change', () =>
+      this.callbacks.onToggleDecoys(toggleDecoys.checked),
+    );
+
+    // Event delegation for clickable entity chips inside inspector
+    this.inspectorBodyEl.addEventListener('click', (ev) => {
+      const target = (ev.target as HTMLElement).closest<HTMLElement>('[data-select-type]');
+      if (target) {
+        const type = target.dataset.selectType as 'satellite' | 'missile' | 'track';
+        const id = target.dataset.selectId!;
+        this.setSelectedEntity({ type, id });
+        this.callbacks.onSelectEntity({ type, id });
+        return;
+      }
+      if ((ev.target as HTMLElement).closest('#btn-clear-inspector')) {
+        this.setSelectedEntity(null);
+        this.callbacks.onSelectEntity(null);
+      }
+    });
+
+    // Event delegation for clicking comms log entries to jump to satellite/track
+    this.commsFeedEl.addEventListener('click', (ev) => {
+      const row = (ev.target as HTMLElement).closest<HTMLElement>('[data-log-type]');
+      if (!row) return;
+      const selectType = row.dataset.logType as 'satellite' | 'track';
+      const selectId = row.dataset.logId!;
+      this.setSelectedEntity({ type: selectType, id: selectId });
+      this.callbacks.onSelectEntity({ type: selectType, id: selectId });
+    });
+  }
+
+  public setClickToLaunchMode(enabled: boolean): void {
+    this.clickLaunchActive = enabled;
+    this.clickLaunchBtn.classList.toggle('armed', enabled);
+    this.clickLaunchBtn.textContent = enabled ? 'ARMED (CLICK GLOBE)' : 'CLICK-LAUNCH';
+    this.modeBannerEl.classList.toggle('visible', enabled);
+    this.callbacks.onToggleClickLaunch(enabled);
+  }
+
+  public isClickToLaunchActive(): boolean {
+    return this.clickLaunchActive;
   }
 
   public setPlaying(isPlaying: boolean): void {
@@ -278,9 +452,289 @@ export class TacticalHud {
     this.playBtn.classList.toggle('active', !isPlaying);
   }
 
+  public setSelectedEntity(selection: SelectedEntityRef): void {
+    this.selected = selection;
+  }
+
   public update(engine: SimulationEngine, fps: number): void {
     this.clockEl.textContent = formatSimClock(engine.simTimeS);
     this.threatsEl.textContent = `${engine.getActiveThreatCount()}`;
+    this.trackedEl.textContent = `${engine.getTrackedThreatCount()}`;
+    this.oislLinksEl.textContent = `${engine.oislGraph.links.length}`;
     this.fpsEl.textContent = `${Math.round(fps)}`;
+
+    this.renderInspector(engine);
+    this.renderCommsLog(engine.getCommsLog());
+  }
+
+  private renderInspector(engine: SimulationEngine): void {
+    if (!this.selected) {
+      const activeMissiles = engine.missiles.filter((m) => m.phase !== 'IMPACTED');
+      const quickChips = activeMissiles
+        .slice(0, 6)
+        .map(
+          (m) =>
+            `<button class="entity-chip threat" type="button" data-select-type="missile" data-select-id="${m.id}">${m.id}</button>`,
+        )
+        .join('');
+      const satChips = engine.satellites
+        .slice(0, 5)
+        .map(
+          (s) =>
+            `<button class="entity-chip" type="button" data-select-type="satellite" data-select-id="${s.id}">${s.id}</button>`,
+        )
+        .join('');
+
+      this.inspectorBodyEl.innerHTML = `
+        <div class="inspector-empty">
+          Click any satellite, threat, or EKF track on the globe to inspect live telemetry.
+        </div>
+        ${
+          quickChips
+            ? `<div class="chip-list">${quickChips}</div>`
+            : `<div class="chip-list">${satChips}</div>`
+        }
+      `;
+      return;
+    }
+
+    if (this.selected.type === 'satellite') {
+      const sat = engine.satellites.find((s) => s.id === this.selected!.id);
+      if (!sat) {
+        this.selected = null;
+        return;
+      }
+      this.inspectorBodyEl.innerHTML = this.buildSatelliteInspectorHtml(sat, engine.simTimeS);
+      return;
+    }
+
+    // Missile or Track selection — resolve both belief track and ground truth when present
+    let missile: MissileGroundTruth | undefined;
+    let track: TrackBelief | undefined;
+
+    if (this.selected.type === 'missile') {
+      missile = engine.missiles.find((m) => m.id === this.selected!.id);
+      track = engine.tracking.getTrackByCorrelationId(this.selected.id);
+    } else {
+      track = engine.tracking.getTrackById(this.selected.id);
+      if (track) {
+        missile = engine.missiles.find((m) => m.id === track!.correlationId);
+      }
+    }
+
+    if (!missile && !track) {
+      this.selected = null;
+      return;
+    }
+
+    this.inspectorBodyEl.innerHTML = this.buildThreatInspectorHtml(missile, track, engine);
+  }
+
+  private buildSatelliteInspectorHtml(sat: SatelliteState, simTimeS: number): string {
+    const lla = eciToLla(sat.position, simTimeS);
+    const speedKms = lengthVec3(sat.velocity) / 1000;
+    const isTracking = sat.observingIds.length > 0;
+    const statusText = isTracking ? `TRACKING (${sat.observingIds.length})` : 'NOMINAL';
+    const badgeClass = isTracking ? 'emerald' : 'cyan';
+
+    const neighborChips =
+      sat.neighbors.length > 0
+        ? sat.neighbors
+            .map(
+              (nid) =>
+                `<button class="entity-chip" type="button" data-select-type="satellite" data-select-id="${nid}">${nid}</button>`,
+            )
+            .join('')
+        : '<span class="telemetry-v">NONE (ISOLATED)</span>';
+
+    const obsChips =
+      sat.observingIds.length > 0
+        ? sat.observingIds
+            .map(
+              (mid) =>
+                `<button class="entity-chip threat" type="button" data-select-type="missile" data-select-id="${mid}">${mid}</button>`,
+            )
+            .join('')
+        : '<span class="telemetry-v">CLEAR SKY</span>';
+
+    return `
+      <div class="inspector-card">
+        <div class="inspector-head">
+          <span class="inspector-id">${sat.id}</span>
+          <div style="display:flex;align-items:center;gap:4px;">
+            <span class="inspector-badge ${badgeClass}">${statusText}</span>
+            <button id="btn-clear-inspector" class="inspector-clear-btn" type="button" title="Clear selection">&times;</button>
+          </div>
+        </div>
+        <div class="telemetry-grid">
+          <div class="telemetry-cell wide">
+            <span class="telemetry-k">GEODETIC LAT / LON</span>
+            <span class="telemetry-v">${formatLatLon(lla.latDeg, lla.lonDeg)}</span>
+          </div>
+          <div class="telemetry-cell">
+            <span class="telemetry-k">ALTITUDE</span>
+            <span class="telemetry-v cyan">${lla.altKm.toFixed(1)} km</span>
+          </div>
+          <div class="telemetry-cell">
+            <span class="telemetry-k">SPEED</span>
+            <span class="telemetry-v">${speedKms.toFixed(2)} km/s</span>
+          </div>
+          <div class="telemetry-cell wide">
+            <span class="telemetry-k">ECI VELOCITY (km/s)</span>
+            <span class="telemetry-v">[${(sat.velocity.x / 1000).toFixed(2)}, ${(
+      sat.velocity.y / 1000
+    ).toFixed(2)}, ${(sat.velocity.z / 1000).toFixed(2)}]</span>
+          </div>
+          <div class="telemetry-cell wide">
+            <span class="telemetry-k">OISL NEIGHBORS (${sat.neighbors.length})</span>
+            <div class="chip-list">${neighborChips}</div>
+          </div>
+          <div class="telemetry-cell wide">
+            <span class="telemetry-k">IR LINE-OF-SIGHT</span>
+            <div class="chip-list">${obsChips}</div>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  private buildThreatInspectorHtml(
+    missile: MissileGroundTruth | undefined,
+    track: TrackBelief | undefined,
+    engine: SimulationEngine,
+  ): string {
+    const pos = missile
+      ? missile.position
+      : { x: track!.state[0], y: track!.state[1], z: track!.state[2] };
+    const vel = missile
+      ? missile.velocity
+      : { x: track!.state[3], y: track!.state[4], z: track!.state[5] };
+
+    const lla = eciToLla(pos, engine.simTimeS);
+    const speedKms = lengthVec3(vel) / 1000;
+
+    const titleId = missile ? missile.id : track!.trackId;
+    const phaseLabel = missile
+      ? missile.isDecoy
+        ? `DECOY · ${missile.phase}`
+        : missile.phase
+      : track!.status;
+    const badgeClass =
+      missile?.phase === 'BOOST' || missile?.phase === 'MANEUVER'
+        ? 'amber'
+        : missile?.isDecoy
+          ? 'muted'
+          : track?.status === 'CONVERGED'
+            ? 'emerald'
+            : 'crimson';
+
+    const metrics = missile ? engine.getTrackAccuracyMetrics(missile.id) : null;
+    const errClass =
+      metrics && metrics.positionErrorM < 500
+        ? 'emerald'
+        : metrics && metrics.positionErrorM < 2_000
+          ? 'amber'
+          : 'crimson';
+
+    const observerChips =
+      track && track.observerIds.length > 0
+        ? track.observerIds
+            .map(
+              (sid) =>
+                `<button class="entity-chip" type="button" data-select-type="satellite" data-select-id="${sid}">${sid}</button>`,
+            )
+            .join('')
+        : '<span class="telemetry-v">AWAITING &ge;2 SAT LOCK</span>';
+
+    const pred = track?.predictedImpact ?? missile?.predictedImpact ?? null;
+    const impactStr = pred
+      ? `${formatLatLon(pred.latDeg, pred.lonDeg)} (${Math.round(pred.timeToImpactS)}s)`
+      : 'COMPUTING...';
+
+    return `
+      <div class="inspector-card">
+        <div class="inspector-head">
+          <span class="inspector-id">${titleId}${track && missile ? ` / ${track.trackId}` : ''}</span>
+          <div style="display:flex;align-items:center;gap:4px;">
+            <span class="inspector-badge ${badgeClass}">${phaseLabel}</span>
+            <button id="btn-clear-inspector" class="inspector-clear-btn" type="button" title="Clear selection">&times;</button>
+          </div>
+        </div>
+        <div class="telemetry-grid">
+          <div class="telemetry-cell wide">
+            <span class="telemetry-k">GEODETIC LAT / LON</span>
+            <span class="telemetry-v">${formatLatLon(lla.latDeg, lla.lonDeg)}</span>
+          </div>
+          <div class="telemetry-cell">
+            <span class="telemetry-k">ALTITUDE</span>
+            <span class="telemetry-v cyan">${lla.altKm.toFixed(1)} km</span>
+          </div>
+          <div class="telemetry-cell">
+            <span class="telemetry-k">SPEED</span>
+            <span class="telemetry-v">${speedKms.toFixed(2)} km/s</span>
+          </div>
+          <div class="telemetry-cell wide">
+            <span class="telemetry-k">ECI VELOCITY (km/s)</span>
+            <span class="telemetry-v">[${(vel.x / 1000).toFixed(2)}, ${(vel.y / 1000).toFixed(
+      2,
+    )}, ${(vel.z / 1000).toFixed(2)}]</span>
+          </div>
+          <div class="telemetry-cell">
+            <span class="telemetry-k">TRUE vs EKF ERR</span>
+            <span class="telemetry-v ${metrics ? errClass : ''}">${
+      metrics ? formatMeters(metrics.positionErrorM) : 'NO LOCK'
+    }</span>
+          </div>
+          <div class="telemetry-cell">
+            <span class="telemetry-k">EKF 1&sigma; RADIUS</span>
+            <span class="telemetry-v ${track ? 'emerald' : ''}">${
+      track ? formatMeters(track.sigmaPositionM) : '—'
+    }</span>
+          </div>
+          <div class="telemetry-cell wide">
+            <span class="telemetry-k">PREDICTED IMPACT</span>
+            <span class="telemetry-v">${impactStr}</span>
+          </div>
+          <div class="telemetry-cell wide">
+            <span class="telemetry-k">STEREO OBSERVERS (${track ? track.observerIds.length : 0})</span>
+            <div class="chip-list">${observerChips}</div>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  private renderCommsLog(entries: readonly CommsLogEntry[]): void {
+    const latestId = entries.length > 0 ? entries[entries.length - 1].id : null;
+    if (latestId === this.lastRenderedLogId && entries.length === this.lastRenderedLogCount) {
+      return;
+    }
+    this.lastRenderedLogId = latestId;
+    this.lastRenderedLogCount = entries.length;
+    this.commsCountEl.textContent = `${entries.length}`;
+
+    if (entries.length === 0) {
+      this.commsFeedEl.innerHTML =
+        '<div class="inspector-empty">Mesh standby. Launch a threat to observe OISL routing and EKF lock events.</div>';
+      return;
+    }
+
+    // Show latest 32 events newest-first so critical detections stay immediately visible at top
+    const recent = entries.slice(-32).reverse();
+    this.commsFeedEl.innerHTML = recent
+      .map((entry) => {
+        const clickAttrs = entry.trackId
+          ? `data-log-type="track" data-log-id="${entry.trackId}"`
+          : entry.sourceSatId
+            ? `data-log-type="satellite" data-log-id="${entry.sourceSatId}"`
+            : '';
+        return `
+          <div class="comms-entry ${entry.type}" ${clickAttrs}>
+            <span class="comms-time">${formatSimClock(entry.simTimeS)}</span>
+            <span class="comms-msg">${escapeHtml(entry.message)}</span>
+          </div>
+        `;
+      })
+      .join('');
   }
 }

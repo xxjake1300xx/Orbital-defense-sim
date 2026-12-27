@@ -11,16 +11,27 @@ function bootstrap(): void {
   }
 
   const engine = new SimulationEngine();
-  const scene = new OrbitalScene(viewportRoot, {
-    onGlobeClickLaunch: (latDeg, lonDeg) => {
-      engine.launchFromClick(latDeg, lonDeg);
-    },
-  });
-
   let isPlaying = true;
   let timeScale = 1.0;
 
-  const hud = new TacticalHud(hudRoot, engine, {
+  let hud!: TacticalHud;
+
+  const scene = new OrbitalScene(viewportRoot, {
+    onGlobeClickLaunch: (latDeg, lonDeg) => {
+      const launched = engine.launchFromClick(latDeg, lonDeg);
+      scene.setSelectedEntityId(launched.id);
+      hud.setSelectedEntity({ type: 'missile', id: launched.id });
+    },
+    onEntitySelect: (entityType, entityId) => {
+      if (entityType && entityId) {
+        hud.setSelectedEntity({ type: entityType, id: entityId });
+      } else {
+        hud.setSelectedEntity(null);
+      }
+    },
+  });
+
+  hud = new TacticalHud(hudRoot, engine, {
     onTogglePlay: () => {
       isPlaying = !isPlaying;
       hud.setPlaying(isPlaying);
@@ -35,7 +46,9 @@ function bootstrap(): void {
       scene.applyVisibility(vis);
     },
     onLaunchRandom: () => {
-      engine.launchRandomMissile();
+      const launched = engine.launchRandomMissile();
+      scene.setSelectedEntityId(launched.id);
+      hud.setSelectedEntity({ type: 'missile', id: launched.id });
     },
     onToggleClickLaunch: (enabled) => {
       scene.setClickToLaunchMode(enabled);
@@ -49,6 +62,28 @@ function bootstrap(): void {
     onToggleDecoys: (enabled) => {
       engine.config.enableDecoys = enabled;
     },
+    onSelectEntity: (selection) => {
+      scene.setSelectedEntityId(selection ? selection.id : null);
+    },
+  });
+
+  // Keyboard shortcuts: Escape exits Click-to-Launch or clears selection; Space toggles Play/Pause
+  window.addEventListener('keydown', (ev) => {
+    const tag = (ev.target as HTMLElement | null)?.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+
+    if (ev.key === 'Escape') {
+      if (hud.isClickToLaunchActive()) {
+        hud.setClickToLaunchMode(false);
+      } else {
+        scene.setSelectedEntityId(null);
+        hud.setSelectedEntity(null);
+      }
+    } else if (ev.key === ' ') {
+      ev.preventDefault();
+      isPlaying = !isPlaying;
+      hud.setPlaying(isPlaying);
+    }
   });
 
   let lastFrameMs = performance.now();
