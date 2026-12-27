@@ -69,6 +69,8 @@ export class TrackingRenderer {
   // Pooled animated laser pulses
   private readonly pulseSlots: PulseVisualSlot[] = [];
   private readonly visualPulses = new Map<string, ActiveVisualPulse>();
+  private readonly seenPulseIds = new Set<string>();
+  private readonly routeLastAnimMs = new Map<string, number>();
 
   // Shared geometries & materials
   private readonly markerGeo: THREE.OctahedronGeometry;
@@ -330,9 +332,20 @@ export class TrackingRenderer {
     }
 
     // 3. Ingest newly emitted OISL packets into real-time visual animation registry
+    // Rate-limit identical routes to >= 320 ms real-time spacing so 50x dilation stays crisp
     for (let i = 0; i < pulses.length; i++) {
       const p = pulses[i];
-      if (!this.visualPulses.has(p.id)) {
+      if (this.seenPulseIds.has(p.id)) continue;
+      this.seenPulseIds.add(p.id);
+      if (this.seenPulseIds.size > 400) {
+        this.seenPulseIds.clear();
+        for (const k of this.visualPulses.keys()) this.seenPulseIds.add(k);
+      }
+
+      const routeKey = p.hops.join('>');
+      const lastMs = this.routeLastAnimMs.get(routeKey) ?? -1e9;
+      if (p.type === 'EKF_CONVERGED' || p.type === 'STEREO_LOCK' || nowRealMs - lastMs >= 320) {
+        this.routeLastAnimMs.set(routeKey, nowRealMs);
         this.visualPulses.set(p.id, { pulse: p, startRealMs: nowRealMs });
       }
     }

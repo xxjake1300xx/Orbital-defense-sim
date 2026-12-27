@@ -39,24 +39,31 @@ export class TrackingManager {
   public readonly activePulses: OislPacketPulse[] = [];
 
   private readonly tracksByCorrelation = new Map<string, InternalTrackRecord>();
+  private readonly trackListCache: TrackBelief[] = [];
   private readonly loggedSingleDetect = new Set<string>();
 
   private trackSeq = 0;
   private logSeq = 0;
   private pulseSeq = 0;
+  private trackListDirty = false;
 
   public reset(): void {
     this.tracksByCorrelation.clear();
+    this.trackListCache.length = 0;
+    this.trackListDirty = false;
     this.loggedSingleDetect.clear();
     this.activePulses.length = 0;
   }
 
-  public getTracks(): TrackBelief[] {
-    const out: TrackBelief[] = [];
-    for (const rec of this.tracksByCorrelation.values()) {
-      out.push(rec.belief);
+  public getTracks(): readonly TrackBelief[] {
+    if (this.trackListDirty) {
+      this.trackListCache.length = 0;
+      for (const rec of this.tracksByCorrelation.values()) {
+        this.trackListCache.push(rec.belief);
+      }
+      this.trackListDirty = false;
     }
-    return out;
+    return this.trackListCache;
   }
 
   public getTrackById(trackId: string): TrackBelief | undefined {
@@ -177,6 +184,7 @@ export class TrackingManager {
       // Drop stale tracks that impacted or coasted out of visibility
       if (ageS > TRACK_COAST_DROP_S || (ageS > 3.0 && estAltM < -25_000)) {
         this.tracksByCorrelation.delete(corrId);
+        this.trackListDirty = true;
       }
     }
   }
@@ -276,6 +284,7 @@ export class TrackingManager {
           lastTrailSampleS: simTimeS,
           lastImpactPredS: simTimeS - 2.0,
         });
+        this.trackListDirty = true;
 
         // Route initial stereo lock packets across OISL mesh
         this.routeTrackPackets(belief, group, oislGraph, simTimeS, 'STEREO_LOCK');
@@ -321,7 +330,7 @@ export class TrackingManager {
       }
 
       // Periodically route OISL fusion laser pulses across active hops
-      if (observers.length >= 2 && simTimeS - existing.lastRoutePulseS >= 3.0) {
+      if (observers.length >= 2 && simTimeS - existing.lastRoutePulseS >= 6.0) {
         existing.lastRoutePulseS = simTimeS;
         this.routeTrackPackets(belief, group, oislGraph, simTimeS, 'TRACK_FUSED');
       }

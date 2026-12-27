@@ -97,6 +97,7 @@ body,
    ========================================================================== */
 .hud-topbar {
   pointer-events: auto;
+  user-select: none;
   position: absolute;
   top: 8px;
   left: 10px;
@@ -642,11 +643,13 @@ input[type='range']::-webkit-slider-thumb {
   display: flex;
   flex-direction: column;
   gap: 3px;
-  max-height: 220px;
+  max-height: 224px;
   overflow-y: auto;
-  padding-right: 2px;
+  padding: 0 2px 14px 0;
   font-family: var(--font-mono);
   font-size: 9.5px;
+  -webkit-mask-image: linear-gradient(to bottom, #000 0%, #000 88%, transparent 100%);
+  mask-image: linear-gradient(to bottom, #000 0%, #000 88%, transparent 100%);
 }
 
 .comms-entry {

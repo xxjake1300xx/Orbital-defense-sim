@@ -92,6 +92,10 @@ export class TacticalHud {
   private selected: SelectedEntityRef = null;
   private lastRenderedLogId: string | null = null;
   private lastRenderedLogCount = -1;
+  private inspectorTemplateKey = '';
+  private inspectorAuxKey = '';
+  private readonly inspectorFields = new Map<string, HTMLElement>();
+  private latestEngine: SimulationEngine | null = null;
 
   private readonly visibility: RenderVisibilityOptions = {
     showOrbits: true,
@@ -415,11 +419,13 @@ export class TacticalHud {
         const id = target.dataset.selectId!;
         this.setSelectedEntity({ type, id });
         this.callbacks.onSelectEntity({ type, id });
+        if (this.latestEngine) this.renderInspector(this.latestEngine);
         return;
       }
       if ((ev.target as HTMLElement).closest('#btn-clear-inspector')) {
         this.setSelectedEntity(null);
         this.callbacks.onSelectEntity(null);
+        if (this.latestEngine) this.renderInspector(this.latestEngine);
       }
     });
 
@@ -431,6 +437,7 @@ export class TacticalHud {
       const selectId = row.dataset.logId!;
       this.setSelectedEntity({ type: selectType, id: selectId });
       this.callbacks.onSelectEntity({ type: selectType, id: selectId });
+      if (this.latestEngine) this.renderInspector(this.latestEngine);
     });
   }
 
@@ -454,9 +461,13 @@ export class TacticalHud {
 
   public setSelectedEntity(selection: SelectedEntityRef): void {
     this.selected = selection;
+    if (this.latestEngine) {
+      this.renderInspector(this.latestEngine);
+    }
   }
 
   public update(engine: SimulationEngine, fps: number): void {
+    this.latestEngine = engine;
     this.clockEl.textContent = formatSimClock(engine.simTimeS);
     this.threatsEl.textContent = `${engine.getActiveThreatCount()}`;
     this.trackedEl.textContent = `${engine.getTrackedThreatCount()}`;
@@ -467,34 +478,65 @@ export class TacticalHud {
     this.renderCommsLog(engine.getCommsLog());
   }
 
+  private cacheInspectorFields(): void {
+    this.inspectorFields.clear();
+    const nodes = this.inspectorBodyEl.querySelectorAll<HTMLElement>('[data-field]');
+    for (let i = 0; i < nodes.length; i++) {
+      const el = nodes[i];
+      const key = el.dataset.field;
+      if (key) this.inspectorFields.set(key, el);
+    }
+  }
+
+  private setFieldText(key: string, text: string): void {
+    const el = this.inspectorFields.get(key);
+    if (el && el.textContent !== text) {
+      el.textContent = text;
+    }
+  }
+
+  private setFieldClass(key: string, cls: string): void {
+    const el = this.inspectorFields.get(key);
+    if (el && el.className !== cls) {
+      el.className = cls;
+    }
+  }
+
   private renderInspector(engine: SimulationEngine): void {
     if (!this.selected) {
       const activeMissiles = engine.missiles.filter((m) => m.phase !== 'IMPACTED');
-      const quickChips = activeMissiles
-        .slice(0, 6)
-        .map(
-          (m) =>
-            `<button class="entity-chip threat" type="button" data-select-type="missile" data-select-id="${m.id}">${m.id}</button>`,
-        )
-        .join('');
-      const satChips = engine.satellites
-        .slice(0, 5)
-        .map(
-          (s) =>
-            `<button class="entity-chip" type="button" data-select-type="satellite" data-select-id="${s.id}">${s.id}</button>`,
-        )
-        .join('');
+      const useMissiles = activeMissiles.length > 0;
+      const chipIds = useMissiles
+        ? activeMissiles.slice(0, 6).map((m) => m.id)
+        : engine.satellites.slice(0, 5).map((s) => s.id);
+      const templateKey = `empty:${useMissiles ? 'm' : 's'}:${chipIds.join(',')}`;
 
-      this.inspectorBodyEl.innerHTML = `
-        <div class="inspector-empty">
-          Click any satellite, threat, or EKF track on the globe to inspect live telemetry.
-        </div>
-        ${
-          quickChips
-            ? `<div class="chip-list">${quickChips}</div>`
-            : `<div class="chip-list">${satChips}</div>`
-        }
-      `;
+      // Only touch DOM when standby chip list changes (preserves click targets cleanly!)
+      if (this.inspectorTemplateKey !== templateKey) {
+        this.inspectorTemplateKey = templateKey;
+        this.inspectorAuxKey = '';
+        const chipsHtml = useMissiles
+          ? chipIds
+              .map(
+                (id) =>
+                  `<button class="entity-chip threat" type="button" data-select-type="missile" data-select-id="${id}">${id}</button>`,
+              )
+              .join('')
+          : chipIds
+              .map(
+                (id) =>
+                  `<button class="entity-chip" type="button" data-select-type="satellite" data-select-id="${id}">${id}</button>`,
+              )
+              .join('');
+
+        this.inspectorBodyEl.innerHTML = `
+          <div class="inspector-empty">
+            Click any satellite, threat, or EKF track on the globe to inspect live telemetry.
+          </div>
+          <div class="chip-list">${chipsHtml}</div>
+        `;
+        this.inspectorFields.clear();
+      }
       return;
     }
 
@@ -502,9 +544,10 @@ export class TacticalHud {
       const sat = engine.satellites.find((s) => s.id === this.selected!.id);
       if (!sat) {
         this.selected = null;
+        this.renderInspector(engine);
         return;
       }
-      this.inspectorBodyEl.innerHTML = this.buildSatelliteInspectorHtml(sat, engine.simTimeS);
+      this.updateSatelliteInspector(sat, engine.simTimeS);
       return;
     }
 
@@ -524,85 +567,165 @@ export class TacticalHud {
 
     if (!missile && !track) {
       this.selected = null;
+      this.renderInspector(engine);
       return;
     }
 
-    this.inspectorBodyEl.innerHTML = this.buildThreatInspectorHtml(missile, track, engine);
+    this.updateThreatInspector(missile, track, engine);
   }
 
-  private buildSatelliteInspectorHtml(sat: SatelliteState, simTimeS: number): string {
+  private updateSatelliteInspector(sat: SatelliteState, simTimeS: number): void {
+    const templateKey = `sat:${sat.id}`;
+    if (this.inspectorTemplateKey !== templateKey) {
+      this.inspectorTemplateKey = templateKey;
+      this.inspectorAuxKey = '';
+      this.inspectorBodyEl.innerHTML = `
+        <div class="inspector-card">
+          <div class="inspector-head">
+            <span class="inspector-id" data-field="title">${sat.id}</span>
+            <div style="display:flex;align-items:center;gap:4px;">
+              <span class="inspector-badge cyan" data-field="badge">NOMINAL</span>
+              <button id="btn-clear-inspector" class="inspector-clear-btn" type="button" title="Clear selection">&times;</button>
+            </div>
+          </div>
+          <div class="telemetry-grid">
+            <div class="telemetry-cell wide">
+              <span class="telemetry-k">GEODETIC LAT / LON</span>
+              <span class="telemetry-v" data-field="latlon">—</span>
+            </div>
+            <div class="telemetry-cell">
+              <span class="telemetry-k">ALTITUDE</span>
+              <span class="telemetry-v cyan" data-field="alt">—</span>
+            </div>
+            <div class="telemetry-cell">
+              <span class="telemetry-k">SPEED</span>
+              <span class="telemetry-v" data-field="speed">—</span>
+            </div>
+            <div class="telemetry-cell wide">
+              <span class="telemetry-k">ECI VELOCITY (km/s)</span>
+              <span class="telemetry-v" data-field="ecivel">—</span>
+            </div>
+            <div class="telemetry-cell wide">
+              <span class="telemetry-k" data-field="neighbors-label">OISL NEIGHBORS (0)</span>
+              <div class="chip-list" data-field="neighbors-chips"></div>
+            </div>
+            <div class="telemetry-cell wide">
+              <span class="telemetry-k">IR LINE-OF-SIGHT</span>
+              <div class="chip-list" data-field="obs-chips"></div>
+            </div>
+          </div>
+        </div>
+      `;
+      this.cacheInspectorFields();
+    }
+
     const lla = eciToLla(sat.position, simTimeS);
     const speedKms = lengthVec3(sat.velocity) / 1000;
     const isTracking = sat.observingIds.length > 0;
-    const statusText = isTracking ? `TRACKING (${sat.observingIds.length})` : 'NOMINAL';
-    const badgeClass = isTracking ? 'emerald' : 'cyan';
 
-    const neighborChips =
-      sat.neighbors.length > 0
-        ? sat.neighbors
-            .map(
-              (nid) =>
-                `<button class="entity-chip" type="button" data-select-type="satellite" data-select-id="${nid}">${nid}</button>`,
-            )
-            .join('')
-        : '<span class="telemetry-v">NONE (ISOLATED)</span>';
+    this.setFieldText('badge', isTracking ? `TRACKING (${sat.observingIds.length})` : 'NOMINAL');
+    this.setFieldClass('badge', `inspector-badge ${isTracking ? 'emerald' : 'cyan'}`);
+    this.setFieldText('latlon', formatLatLon(lla.latDeg, lla.lonDeg));
+    this.setFieldText('alt', `${lla.altKm.toFixed(1)} km`);
+    this.setFieldText('speed', `${speedKms.toFixed(2)} km/s`);
+    this.setFieldText(
+      'ecivel',
+      `[${(sat.velocity.x / 1000).toFixed(2)}, ${(sat.velocity.y / 1000).toFixed(2)}, ${(
+        sat.velocity.z / 1000
+      ).toFixed(2)}]`,
+    );
+    this.setFieldText('neighbors-label', `OISL NEIGHBORS (${sat.neighbors.length})`);
 
-    const obsChips =
-      sat.observingIds.length > 0
-        ? sat.observingIds
-            .map(
-              (mid) =>
-                `<button class="entity-chip threat" type="button" data-select-type="missile" data-select-id="${mid}">${mid}</button>`,
-            )
-            .join('')
-        : '<span class="telemetry-v">CLEAR SKY</span>';
-
-    return `
-      <div class="inspector-card">
-        <div class="inspector-head">
-          <span class="inspector-id">${sat.id}</span>
-          <div style="display:flex;align-items:center;gap:4px;">
-            <span class="inspector-badge ${badgeClass}">${statusText}</span>
-            <button id="btn-clear-inspector" class="inspector-clear-btn" type="button" title="Clear selection">&times;</button>
-          </div>
-        </div>
-        <div class="telemetry-grid">
-          <div class="telemetry-cell wide">
-            <span class="telemetry-k">GEODETIC LAT / LON</span>
-            <span class="telemetry-v">${formatLatLon(lla.latDeg, lla.lonDeg)}</span>
-          </div>
-          <div class="telemetry-cell">
-            <span class="telemetry-k">ALTITUDE</span>
-            <span class="telemetry-v cyan">${lla.altKm.toFixed(1)} km</span>
-          </div>
-          <div class="telemetry-cell">
-            <span class="telemetry-k">SPEED</span>
-            <span class="telemetry-v">${speedKms.toFixed(2)} km/s</span>
-          </div>
-          <div class="telemetry-cell wide">
-            <span class="telemetry-k">ECI VELOCITY (km/s)</span>
-            <span class="telemetry-v">[${(sat.velocity.x / 1000).toFixed(2)}, ${(
-      sat.velocity.y / 1000
-    ).toFixed(2)}, ${(sat.velocity.z / 1000).toFixed(2)}]</span>
-          </div>
-          <div class="telemetry-cell wide">
-            <span class="telemetry-k">OISL NEIGHBORS (${sat.neighbors.length})</span>
-            <div class="chip-list">${neighborChips}</div>
-          </div>
-          <div class="telemetry-cell wide">
-            <span class="telemetry-k">IR LINE-OF-SIGHT</span>
-            <div class="chip-list">${obsChips}</div>
-          </div>
-        </div>
-      </div>
-    `;
+    // Only rebuild neighbor/LOS chip buttons when membership actually changes
+    const auxKey = `${sat.neighbors.join(',')}|${sat.observingIds.join(',')}`;
+    if (this.inspectorAuxKey !== auxKey) {
+      this.inspectorAuxKey = auxKey;
+      const neighborsEl = this.inspectorFields.get('neighbors-chips');
+      if (neighborsEl) {
+        neighborsEl.innerHTML =
+          sat.neighbors.length > 0
+            ? sat.neighbors
+                .map(
+                  (nid) =>
+                    `<button class="entity-chip" type="button" data-select-type="satellite" data-select-id="${nid}">${nid}</button>`,
+                )
+                .join('')
+            : '<span class="telemetry-v">NONE (ISOLATED)</span>';
+      }
+      const obsEl = this.inspectorFields.get('obs-chips');
+      if (obsEl) {
+        obsEl.innerHTML =
+          sat.observingIds.length > 0
+            ? sat.observingIds
+                .map(
+                  (mid) =>
+                    `<button class="entity-chip threat" type="button" data-select-type="missile" data-select-id="${mid}">${mid}</button>`,
+                )
+                .join('')
+            : '<span class="telemetry-v">CLEAR SKY</span>';
+      }
+    }
   }
 
-  private buildThreatInspectorHtml(
+  private updateThreatInspector(
     missile: MissileGroundTruth | undefined,
     track: TrackBelief | undefined,
     engine: SimulationEngine,
-  ): string {
+  ): void {
+    const titleId = missile ? missile.id : track!.trackId;
+    const templateKey = `threat:${titleId}`;
+
+    if (this.inspectorTemplateKey !== templateKey) {
+      this.inspectorTemplateKey = templateKey;
+      this.inspectorAuxKey = '';
+      this.inspectorBodyEl.innerHTML = `
+        <div class="inspector-card">
+          <div class="inspector-head">
+            <span class="inspector-id" data-field="title">${titleId}</span>
+            <div style="display:flex;align-items:center;gap:4px;">
+              <span class="inspector-badge crimson" data-field="badge">TRACKING</span>
+              <button id="btn-clear-inspector" class="inspector-clear-btn" type="button" title="Clear selection">&times;</button>
+            </div>
+          </div>
+          <div class="telemetry-grid">
+            <div class="telemetry-cell wide">
+              <span class="telemetry-k">GEODETIC LAT / LON</span>
+              <span class="telemetry-v" data-field="latlon">—</span>
+            </div>
+            <div class="telemetry-cell">
+              <span class="telemetry-k">ALTITUDE</span>
+              <span class="telemetry-v cyan" data-field="alt">—</span>
+            </div>
+            <div class="telemetry-cell">
+              <span class="telemetry-k">SPEED</span>
+              <span class="telemetry-v" data-field="speed">—</span>
+            </div>
+            <div class="telemetry-cell wide">
+              <span class="telemetry-k">ECI VELOCITY (km/s)</span>
+              <span class="telemetry-v" data-field="ecivel">—</span>
+            </div>
+            <div class="telemetry-cell">
+              <span class="telemetry-k">TRUE vs EKF ERR</span>
+              <span class="telemetry-v" data-field="ekf-err">NO LOCK</span>
+            </div>
+            <div class="telemetry-cell">
+              <span class="telemetry-k">EKF 1&sigma; RADIUS</span>
+              <span class="telemetry-v" data-field="ekf-sigma">—</span>
+            </div>
+            <div class="telemetry-cell wide">
+              <span class="telemetry-k">PREDICTED IMPACT</span>
+              <span class="telemetry-v" data-field="impact">COMPUTING...</span>
+            </div>
+            <div class="telemetry-cell wide">
+              <span class="telemetry-k" data-field="obs-label">STEREO OBSERVERS (0)</span>
+              <div class="chip-list" data-field="obs-chips"></div>
+            </div>
+          </div>
+        </div>
+      `;
+      this.cacheInspectorFields();
+    }
+
     const pos = missile
       ? missile.position
       : { x: track!.state[0], y: track!.state[1], z: track!.state[2] };
@@ -613,7 +736,6 @@ export class TacticalHud {
     const lla = eciToLla(pos, engine.simTimeS);
     const speedKms = lengthVec3(vel) / 1000;
 
-    const titleId = missile ? missile.id : track!.trackId;
     const phaseLabel = missile
       ? missile.isDecoy
         ? `DECOY · ${missile.phase}`
@@ -636,72 +758,47 @@ export class TacticalHud {
           ? 'amber'
           : 'crimson';
 
-    const observerChips =
-      track && track.observerIds.length > 0
-        ? track.observerIds
-            .map(
-              (sid) =>
-                `<button class="entity-chip" type="button" data-select-type="satellite" data-select-id="${sid}">${sid}</button>`,
-            )
-            .join('')
-        : '<span class="telemetry-v">AWAITING &ge;2 SAT LOCK</span>';
-
     const pred = track?.predictedImpact ?? missile?.predictedImpact ?? null;
     const impactStr = pred
       ? `${formatLatLon(pred.latDeg, pred.lonDeg)} (${Math.round(pred.timeToImpactS)}s)`
       : 'COMPUTING...';
 
-    return `
-      <div class="inspector-card">
-        <div class="inspector-head">
-          <span class="inspector-id">${titleId}${track && missile ? ` / ${track.trackId}` : ''}</span>
-          <div style="display:flex;align-items:center;gap:4px;">
-            <span class="inspector-badge ${badgeClass}">${phaseLabel}</span>
-            <button id="btn-clear-inspector" class="inspector-clear-btn" type="button" title="Clear selection">&times;</button>
-          </div>
-        </div>
-        <div class="telemetry-grid">
-          <div class="telemetry-cell wide">
-            <span class="telemetry-k">GEODETIC LAT / LON</span>
-            <span class="telemetry-v">${formatLatLon(lla.latDeg, lla.lonDeg)}</span>
-          </div>
-          <div class="telemetry-cell">
-            <span class="telemetry-k">ALTITUDE</span>
-            <span class="telemetry-v cyan">${lla.altKm.toFixed(1)} km</span>
-          </div>
-          <div class="telemetry-cell">
-            <span class="telemetry-k">SPEED</span>
-            <span class="telemetry-v">${speedKms.toFixed(2)} km/s</span>
-          </div>
-          <div class="telemetry-cell wide">
-            <span class="telemetry-k">ECI VELOCITY (km/s)</span>
-            <span class="telemetry-v">[${(vel.x / 1000).toFixed(2)}, ${(vel.y / 1000).toFixed(
-      2,
-    )}, ${(vel.z / 1000).toFixed(2)}]</span>
-          </div>
-          <div class="telemetry-cell">
-            <span class="telemetry-k">TRUE vs EKF ERR</span>
-            <span class="telemetry-v ${metrics ? errClass : ''}">${
-      metrics ? formatMeters(metrics.positionErrorM) : 'NO LOCK'
-    }</span>
-          </div>
-          <div class="telemetry-cell">
-            <span class="telemetry-k">EKF 1&sigma; RADIUS</span>
-            <span class="telemetry-v ${track ? 'emerald' : ''}">${
-      track ? formatMeters(track.sigmaPositionM) : '—'
-    }</span>
-          </div>
-          <div class="telemetry-cell wide">
-            <span class="telemetry-k">PREDICTED IMPACT</span>
-            <span class="telemetry-v">${impactStr}</span>
-          </div>
-          <div class="telemetry-cell wide">
-            <span class="telemetry-k">STEREO OBSERVERS (${track ? track.observerIds.length : 0})</span>
-            <div class="chip-list">${observerChips}</div>
-          </div>
-        </div>
-      </div>
-    `;
+    this.setFieldText('title', `${titleId}${track && missile ? ` / ${track.trackId}` : ''}`);
+    this.setFieldText('badge', phaseLabel);
+    this.setFieldClass('badge', `inspector-badge ${badgeClass}`);
+    this.setFieldText('latlon', formatLatLon(lla.latDeg, lla.lonDeg));
+    this.setFieldText('alt', `${lla.altKm.toFixed(1)} km`);
+    this.setFieldText('speed', `${speedKms.toFixed(2)} km/s`);
+    this.setFieldText(
+      'ecivel',
+      `[${(vel.x / 1000).toFixed(2)}, ${(vel.y / 1000).toFixed(2)}, ${(vel.z / 1000).toFixed(2)}]`,
+    );
+    this.setFieldText('ekf-err', metrics ? formatMeters(metrics.positionErrorM) : 'NO LOCK');
+    this.setFieldClass('ekf-err', `telemetry-v ${metrics ? errClass : ''}`);
+    this.setFieldText('ekf-sigma', track ? formatMeters(track.sigmaPositionM) : '—');
+    this.setFieldClass('ekf-sigma', `telemetry-v ${track ? 'emerald' : ''}`);
+    this.setFieldText('impact', impactStr);
+
+    const obsList = track ? track.observerIds : [];
+    this.setFieldText('obs-label', `STEREO OBSERVERS (${obsList.length})`);
+
+    // Only rebuild observer chip buttons when observer list changes (prevents dropped clicks!)
+    const auxKey = obsList.join(',');
+    if (this.inspectorAuxKey !== auxKey) {
+      this.inspectorAuxKey = auxKey;
+      const obsEl = this.inspectorFields.get('obs-chips');
+      if (obsEl) {
+        obsEl.innerHTML =
+          obsList.length > 0
+            ? obsList
+                .map(
+                  (sid) =>
+                    `<button class="entity-chip" type="button" data-select-type="satellite" data-select-id="${sid}">${sid}</button>`,
+                )
+                .join('')
+            : '<span class="telemetry-v">AWAITING &ge;2 SAT LOCK</span>';
+      }
+    }
   }
 
   private renderCommsLog(entries: readonly CommsLogEntry[]): void {

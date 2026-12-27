@@ -186,7 +186,7 @@ export class SimulationEngine {
     return count;
   }
 
-  public getTracks(): TrackBelief[] {
+  public getTracks(): readonly TrackBelief[] {
     return this.tracking.getTracks();
   }
 
