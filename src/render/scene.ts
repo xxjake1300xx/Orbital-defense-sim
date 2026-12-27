@@ -6,6 +6,7 @@ import { threeToEci } from './coords.ts';
 import { createTacticalGlobe, type TacticalGlobe } from './globe.ts';
 import { MissileRenderer } from './missiles.ts';
 import { SatelliteRenderer } from './satellites.ts';
+import { TrackingRenderer } from './tracking.ts';
 
 export interface RenderVisibilityOptions {
   showOrbits: boolean;
@@ -22,7 +23,8 @@ export interface SceneInteractionCallbacks {
 
 /**
  * Main Three.js 3D viewport scene managing camera, OrbitControls, starfield,
- * rotating tactical Earth, Walker Delta constellation, ballistic missiles, and raycasting.
+ * rotating tactical Earth, Walker Delta constellation, ballistic missiles,
+ * EKF uncertainty spheres, and OISL laser mesh.
  */
 export class OrbitalScene {
   public readonly renderer: THREE.WebGLRenderer;
@@ -32,6 +34,7 @@ export class OrbitalScene {
   public readonly globe: TacticalGlobe;
   public readonly satellites: SatelliteRenderer;
   public readonly missiles: MissileRenderer;
+  public readonly tracking: TrackingRenderer;
 
   private readonly container: HTMLElement;
   private readonly starfield: THREE.Points;
@@ -41,6 +44,7 @@ export class OrbitalScene {
   private readonly raycaster = new THREE.Raycaster();
   private readonly pointerNdc = new THREE.Vector2();
   private readonly tmpEciHit = { x: 0, y: 0, z: 0 };
+  private readonly pickBuffer: THREE.Object3D[] = [];
 
   private pointerDownX = 0;
   private pointerDownY = 0;
@@ -103,8 +107,11 @@ export class OrbitalScene {
 
     this.missiles = new MissileRenderer();
     this.scene.add(this.missiles.eciGroup);
-    // Attach surface predicted impact markers & ground pings to rotating ECEF Earth group
     this.globe.earthGroup.add(this.missiles.ecefSurfaceGroup);
+
+    this.tracking = new TrackingRenderer();
+    this.scene.add(this.tracking.eciGroup);
+    this.globe.earthGroup.add(this.tracking.ecefSurfaceGroup);
 
     this.renderer.domElement.addEventListener('pointerdown', this.onPointerDown);
     this.renderer.domElement.addEventListener('pointerup', this.onPointerUp);
@@ -156,7 +163,6 @@ export class OrbitalScene {
     if (ev.button !== 0) return;
     const dx = ev.clientX - this.pointerDownX;
     const dy = ev.clientY - this.pointerDownY;
-    // Ignore drag gestures used for OrbitControls rotation
     if (dx * dx + dy * dy > 36) return;
 
     const rect = this.renderer.domElement.getBoundingClientRect();
@@ -168,7 +174,6 @@ export class OrbitalScene {
     if (this.clickToLaunchMode) {
       const earthHits = this.raycaster.intersectObject(this.globe.earthSphere, false);
       if (earthHits.length > 0) {
-        // World hit point is in Three.js ECI space -> convert to ECI meters -> LLA at current simTimeS
         threeToEci(earthHits[0].point, this.tmpEciHit);
         const lla = eciToLla(this.tmpEciHit, this.latestSimTimeS);
         this.callbacks.onGlobeClickLaunch?.(lla.latDeg, lla.lonDeg);
@@ -176,9 +181,19 @@ export class OrbitalScene {
       }
     }
 
-    // 2. Entity selection (satellites & missiles)
-    const entityTargets = [...this.missiles.pickTargets, ...this.satellites.pickTargets];
-    const hits = this.raycaster.intersectObjects(entityTargets, false);
+    // 2. Entity selection (missiles, EKF tracks, satellites)
+    this.pickBuffer.length = 0;
+    for (let i = 0; i < this.missiles.pickTargets.length; i++) {
+      this.pickBuffer.push(this.missiles.pickTargets[i]);
+    }
+    for (let i = 0; i < this.tracking.pickTargets.length; i++) {
+      this.pickBuffer.push(this.tracking.pickTargets[i]);
+    }
+    for (let i = 0; i < this.satellites.pickTargets.length; i++) {
+      this.pickBuffer.push(this.satellites.pickTargets[i]);
+    }
+
+    const hits = this.raycaster.intersectObjects(this.pickBuffer, false);
     if (hits.length > 0) {
       const data = hits[0].object.userData as {
         entityType?: 'satellite' | 'missile' | 'track';
@@ -191,7 +206,6 @@ export class OrbitalScene {
       }
     }
 
-    // Clicked empty space or globe outside click-to-launch -> clear selection
     this.selectedEntityId = null;
     this.callbacks.onEntitySelect?.(null, null);
   };
@@ -209,6 +223,8 @@ export class OrbitalScene {
     this.satellites.setOrbitsVisible(options.showOrbits);
     this.satellites.setConesVisible(options.showCones);
     this.missiles.setGroundTruthVisible(options.showGroundTruth);
+    this.tracking.setOislVisible(options.showOislMesh);
+    this.tracking.setUncertaintySpheresVisible(options.showUncertaintySpheres);
   }
 
   public handleResize(): void {
@@ -220,7 +236,7 @@ export class OrbitalScene {
   }
 
   /** Zero-allocation frame sync & render. */
-  public render(engine: SimulationEngine): void {
+  public render(engine: SimulationEngine, nowRealMs: number = performance.now()): void {
     this.latestSimTimeS = engine.simTimeS;
     this.controls.update();
     this.globe.update(engine.simTimeS);
@@ -237,6 +253,15 @@ export class OrbitalScene {
       this.selectedEntityId,
       this.camera,
     );
+    this.tracking.update(
+      engine.satellites,
+      engine.oislGraph,
+      engine.getTracks(),
+      engine.getActivePulses(),
+      this.selectedEntityId,
+      this.camera,
+      nowRealMs,
+    );
     this.renderer.render(this.scene, this.camera);
   }
 
@@ -248,6 +273,7 @@ export class OrbitalScene {
     this.globe.dispose();
     this.satellites.dispose();
     this.missiles.dispose();
+    this.tracking.dispose();
     this.starfield.geometry.dispose();
     (this.starfield.material as THREE.Material).dispose();
     this.renderer.dispose();

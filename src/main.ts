@@ -65,7 +65,7 @@ function bootstrap(): void {
       engine.advance(dtRealS * timeScale);
     }
 
-    scene.render(engine);
+    scene.render(engine, nowMs);
 
     fpsAccumulator += dtRealS;
     fpsFrames++;

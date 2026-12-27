@@ -59,7 +59,7 @@ export const DEFAULT_MAX_SENSOR_RANGE_M = 15_500_000; // 15,500 km horizon-limit
 export const DEFAULT_SENSOR_MIN_ELEVATION_RAD = 0.0; // local horizon mask for low-altitude boost targets
 export const DEFAULT_OISL_MAX_RANGE_M = 12_500_000; // 12,500 km optical inter-satellite link range
 export const DEFAULT_OISL_RELAY_MS = 2.0; // optical-electrical-optical switching latency per hop [ms]
-export const DEFAULT_SENSOR_UPDATE_INTERVAL_S = 0.5; // 2 Hz stereo IR reporting cadence
+export const DEFAULT_SENSOR_UPDATE_INTERVAL_S = 0.25; // 4 Hz stereo IR focal-plane cadence
 
 /** Simulation bounds for UI sliders. */
 export const MIN_TIME_DILATION = 0.1;
