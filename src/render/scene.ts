@@ -12,6 +12,7 @@ export interface RenderVisibilityOptions {
   showOrbits: boolean;
   showLabels: boolean;
   showCones: boolean;
+  showBorders: boolean;
   showOislMesh: boolean;
   showGroundTruth: boolean;
   showUncertaintySpheres: boolean;
@@ -100,7 +101,7 @@ export class OrbitalScene {
     this.starfield = this.createStarfield();
     this.scene.add(this.starfield);
 
-    this.globe = createTacticalGlobe();
+    this.globe = createTacticalGlobe(this.renderer.capabilities.getMaxAnisotropy());
     this.scene.add(this.globe.earthGroup);
     this.scene.add(this.globe.atmosphereMesh);
 
@@ -239,6 +240,7 @@ export class OrbitalScene {
   }
 
   public applyVisibility(options: RenderVisibilityOptions): void {
+    this.globe.setBordersVisible(options.showBorders);
     this.satellites.setOrbitsVisible(options.showOrbits);
     this.satellites.setLabelsVisible(options.showLabels);
     this.satellites.setConesVisible(options.showCones);

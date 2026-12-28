@@ -102,6 +102,7 @@ export class TacticalHud {
     showOrbits: true,
     showLabels: true,
     showCones: true,
+    showBorders: true,
     showOislMesh: true,
     showGroundTruth: true,
     showUncertaintySpheres: true,
@@ -229,6 +230,10 @@ export class TacticalHud {
               <input id="toggle-cones" type="checkbox" checked />
             </label>
             <label class="hud-toggle-row">
+              <span>Country Borders</span>
+              <input id="toggle-borders" type="checkbox" checked />
+            </label>
+            <label class="hud-toggle-row">
               <span>OISL Laser Mesh</span>
               <input id="toggle-oisl" type="checkbox" checked />
             </label>
@@ -321,6 +326,7 @@ export class TacticalHud {
     const toggleOrbits = root.querySelector<HTMLInputElement>('#toggle-orbits')!;
     const toggleLabels = root.querySelector<HTMLInputElement>('#toggle-labels')!;
     const toggleCones = root.querySelector<HTMLInputElement>('#toggle-cones')!;
+    const toggleBorders = root.querySelector<HTMLInputElement>('#toggle-borders')!;
     const toggleOisl = root.querySelector<HTMLInputElement>('#toggle-oisl')!;
     const toggleTruth = root.querySelector<HTMLInputElement>('#toggle-ground-truth')!;
     const toggleUncertainty = root.querySelector<HTMLInputElement>('#toggle-uncertainty')!;
@@ -396,6 +402,10 @@ export class TacticalHud {
     });
     toggleCones.addEventListener('change', () => {
       this.visibility.showCones = toggleCones.checked;
+      emitVis();
+    });
+    toggleBorders.addEventListener('change', () => {
+      this.visibility.showBorders = toggleBorders.checked;
       emitVis();
     });
     toggleOisl.addEventListener('change', () => {

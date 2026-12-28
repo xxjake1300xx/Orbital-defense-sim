@@ -1,7 +1,11 @@
 import * as THREE from 'three';
 import { EARTH_RADIUS_M } from '../sim/constants.ts';
-import { llaToEcef, normalizeLonDeg } from '../sim/coords.ts';
-import { CONTINENT_OUTLINES, type CoastlineRing } from './continents.ts';
+import { llaToEcef } from '../sim/coords.ts';
+import {
+  buildNaturalEarthVectorData,
+  type LonLatRing,
+  type NaturalEarthVectorData,
+} from './continents.ts';
 import { earthRotationYRad, ECI_TO_SCENE_SCALE, eciToThree } from './coords.ts';
 
 export interface TacticalGlobe {
@@ -11,6 +15,8 @@ export interface TacticalGlobe {
   readonly earthSphere: THREE.Mesh;
   /** Atmospheric limb halo mesh (non-rotating ECI shell). */
   readonly atmosphereMesh: THREE.Mesh;
+  /** Toggle internal country border visibility. */
+  setBordersVisible(visible: boolean): void;
   /** Update Earth rotation angle for simulation time t [s]. */
   update(simTimeS: number): void;
   /** Dispose GPU resources. */
@@ -18,20 +24,67 @@ export interface TacticalGlobe {
 }
 
 const EARTH_SCENE_RADIUS = EARTH_RADIUS_M * ECI_TO_SCENE_SCALE; // 6.371 units
-const TEXTURE_WIDTH = 2048;
-const TEXTURE_HEIGHT = 1024;
+const TEXTURE_WIDTH = 4096;
+const TEXTURE_HEIGHT = 2048;
 
-function isOpenPolarRim(ring: CoastlineRing): boolean {
-  if (ring.length < 3) return false;
-  return ring[0][1] === -180 && ring[ring.length - 1][1] === 180;
+interface RingSubpath {
+  readonly minX: number;
+  readonly maxX: number;
+  readonly isPolarSpan: boolean;
+  readonly startLon: number;
+  readonly endLon: number;
+  readonly points: ReadonlyArray<readonly [number, number]>;
 }
 
 /**
- * Rasterize filled dark slate-blue land polygons (#0e1b30) over deeper obsidian
- * oceans (#040812) with subtle glowing cyan-slate coastline accents (#2a4d73).
- * Zero external image or network dependencies.
+ * Unwrap a GeoJSON [lonDeg, latDeg] ring across the antimeridian so canvas strokes/fills
+ * never produce globe-spanning horizontal streaks, and detect pole-spanning rings (Antarctica).
  */
-function createProceduralEarthTexture(): THREE.CanvasTexture {
+function prepareRingSubpath(ring: LonLatRing): RingSubpath | null {
+  if (ring.length < 3) return null;
+
+  const startLon = ring[0][0];
+  let unwrappedLon = startLon;
+  let prevRawLon = startLon;
+  let minLon = startLon;
+  let maxLon = startLon;
+
+  const points: Array<readonly [number, number]> = [[startLon, ring[0][1]]];
+
+  for (let i = 1; i < ring.length; i++) {
+    const rawLon = ring[i][0];
+    const lat = ring[i][1];
+    let dLon = rawLon - prevRawLon;
+    if (dLon > 180) dLon -= 360;
+    else if (dLon < -180) dLon += 360;
+    unwrappedLon += dLon;
+    prevRawLon = rawLon;
+    if (unwrappedLon < minLon) minLon = unwrappedLon;
+    if (unwrappedLon > maxLon) maxLon = unwrappedLon;
+    points.push([unwrappedLon, lat]);
+  }
+
+  const endLon = unwrappedLon;
+  const isPolarSpan = Math.abs(endLon - startLon) > 300;
+  return {
+    minX: ((minLon + 180) / 360) * TEXTURE_WIDTH,
+    maxX: ((maxLon + 180) / 360) * TEXTURE_WIDTH,
+    isPolarSpan,
+    startLon,
+    endLon,
+    points,
+  };
+}
+
+/**
+ * Rasterize filtered Natural Earth 1:50m land polygons once at startup onto an offscreen
+ * 4096x2048 equirectangular canvas (#040812 ocean, #0f1d33 land). Aligned identically with
+ * Three.js SphereGeometry UV mapping and our ECEF prime-meridian / lat-lon convention.
+ */
+function createProceduralEarthTexture(
+  vectorData: NaturalEarthVectorData,
+  maxAnisotropy: number,
+): THREE.CanvasTexture {
   const canvas = document.createElement('canvas');
   canvas.width = TEXTURE_WIDTH;
   canvas.height = TEXTURE_HEIGHT;
@@ -44,120 +97,92 @@ function createProceduralEarthTexture(): THREE.CanvasTexture {
   ctx.fillStyle = '#040812';
   ctx.fillRect(0, 0, TEXTURE_WIDTH, TEXTURE_HEIGHT);
 
-  const traceRingPath = (ring: CoastlineRing, offsetX: number) => {
-    const firstLat = ring[0][0];
-    const firstLon = ring[0][1];
-    let unwrappedLon = firstLon;
-    let prevRawLon = firstLon;
-
+  const traceSubpath = (sub: RingSubpath, offsetX: number) => {
+    const pts = sub.points;
     const toX = (lonDeg: number) => ((lonDeg + 180) / 360) * TEXTURE_WIDTH + offsetX;
     const toY = (latDeg: number) => ((90 - latDeg) / 180) * TEXTURE_HEIGHT;
 
-    ctx.beginPath();
-    ctx.moveTo(toX(unwrappedLon), toY(firstLat));
-
-    for (let i = 1; i < ring.length; i++) {
-      const [lat, rawLon] = ring[i];
-      let dLon = rawLon - prevRawLon;
-      if (dLon > 180) dLon -= 360;
-      else if (dLon < -180) dLon += 360;
-      unwrappedLon += dLon;
-      prevRawLon = rawLon;
-      ctx.lineTo(toX(unwrappedLon), toY(lat));
+    ctx.moveTo(toX(pts[0][0]), toY(pts[0][1]));
+    for (let i = 1; i < pts.length; i++) {
+      ctx.lineTo(toX(pts[i][0]), toY(pts[i][1]));
     }
 
-    if (isOpenPolarRim(ring)) {
-      ctx.lineTo(toX(180), TEXTURE_HEIGHT);
-      ctx.lineTo(toX(-180), TEXTURE_HEIGHT);
+    // Close Antarctica smoothly along the South Pole edge (y = TEXTURE_HEIGHT)
+    if (sub.isPolarSpan) {
+      ctx.lineTo(toX(sub.endLon), TEXTURE_HEIGHT);
+      ctx.lineTo(toX(sub.startLon), TEXTURE_HEIGHT);
     }
     ctx.closePath();
   };
 
-  const getUnwrappedBoundsX = (ring: CoastlineRing): [number, number] => {
-    let unwrappedLon = ring[0][1];
-    let prevRawLon = ring[0][1];
-    let minLon = unwrappedLon;
-    let maxLon = unwrappedLon;
-    for (let i = 1; i < ring.length; i++) {
-      const rawLon = ring[i][1];
-      let dLon = rawLon - prevRawLon;
-      if (dLon > 180) dLon -= 360;
-      else if (dLon < -180) dLon += 360;
-      unwrappedLon += dLon;
-      prevRawLon = rawLon;
-      if (unwrappedLon < minLon) minLon = unwrappedLon;
-      if (unwrappedLon > maxLon) maxLon = unwrappedLon;
+  ctx.fillStyle = '#0f1d33';
+
+  for (let i = 0; i < vectorData.landPolygons.length; i++) {
+    const poly = vectorData.landPolygons[i];
+    const extSub = prepareRingSubpath(poly.exterior);
+    if (!extSub) continue;
+
+    const holeSubs: RingSubpath[] = [];
+    for (let h = 0; h < poly.holes.length; h++) {
+      const hs = prepareRingSubpath(poly.holes[h]);
+      if (hs) holeSubs.push(hs);
     }
-    return [
-      ((minLon + 180) / 360) * TEXTURE_WIDTH,
-      ((maxLon + 180) / 360) * TEXTURE_WIDTH,
-    ];
-  };
 
-  // Pass 1: Soft outer coastline glow & dark slate-blue land fill
-  ctx.lineJoin = 'round';
-  ctx.lineCap = 'round';
-  for (const ring of CONTINENT_OUTLINES) {
-    const [minX, maxX] = getUnwrappedBoundsX(ring);
     const offsets: number[] = [0];
-    if (minX < 0) offsets.push(TEXTURE_WIDTH);
-    if (maxX > TEXTURE_WIDTH) offsets.push(-TEXTURE_WIDTH);
-
-    for (const offsetX of offsets) {
-      traceRingPath(ring, offsetX);
-      ctx.save();
-      ctx.shadowColor = 'rgba(42, 77, 115, 0.72)';
-      ctx.shadowBlur = 5;
-      ctx.fillStyle = '#0e1b30';
-      ctx.fill();
-      ctx.restore();
+    if (!extSub.isPolarSpan) {
+      if (extSub.minX < 0) offsets.push(TEXTURE_WIDTH);
+      if (extSub.maxX > TEXTURE_WIDTH) offsets.push(-TEXTURE_WIDTH);
+    } else if (extSub.endLon < extSub.startLon) {
+      // Westward polar wrap (-180 -> -540): shift +TEXTURE_WIDTH into [0, W]
+      offsets.push(TEXTURE_WIDTH);
     }
-  }
 
-  // Pass 2: Subtle crisp coastline edge highlight painted directly onto land perimeter
-  for (const ring of CONTINENT_OUTLINES) {
-    const [minX, maxX] = getUnwrappedBoundsX(ring);
-    const offsets: number[] = [0];
-    if (minX < 0) offsets.push(TEXTURE_WIDTH);
-    if (maxX > TEXTURE_WIDTH) offsets.push(-TEXTURE_WIDTH);
-
-    for (const offsetX of offsets) {
-      traceRingPath(ring, offsetX);
-      ctx.strokeStyle = '#1c3756';
-      ctx.lineWidth = 2.0;
-      ctx.stroke();
+    for (let o = 0; o < offsets.length; o++) {
+      const offsetX = offsets[o];
+      ctx.beginPath();
+      traceSubpath(extSub, offsetX);
+      for (let h = 0; h < holeSubs.length; h++) {
+        traceSubpath(holeSubs[h], offsetX);
+      }
+      ctx.fill('evenodd');
     }
   }
 
   const texture = new THREE.CanvasTexture(canvas);
   texture.colorSpace = THREE.SRGBColorSpace;
   texture.wrapS = THREE.RepeatWrapping;
-  texture.anisotropy = 8;
+  texture.wrapT = THREE.ClampToEdgeWrapping;
+  texture.minFilter = THREE.LinearMipmapLinearFilter;
+  texture.magFilter = THREE.LinearFilter;
+  texture.generateMipmaps = true;
+  texture.anisotropy = Math.min(Math.max(maxAnisotropy, 1), 16);
   texture.needsUpdate = true;
   return texture;
 }
 
 /**
- * Create the high-contrast tactical Earth globe with:
- * - Procedural filled dark slate-blue landmasses (#0e1b30) over obsidian oceans (#040812)
- * - Crisp glowing cyan-slate 3D vector coastlines (#2a4d73 + subtle additive glow)
- * - Faint 15-degree lat/lon graticule grid
+ * Create the high-resolution hybrid tactical Earth globe:
+ * - Natural Earth 1:50m filled land polygons on a 4096x2048 CanvasTexture (#0f1d33 over #040812)
+ * - Faint 15-degree lat/lon graticule grid (at R * 1.0010)
+ * - Merged 3D vector internal country borders (#1d354f at ~35% opacity, toggleable)
+ * - Merged 3D vector coastlines (#386996 at R * 1.0015 + subtle additive rim accent)
  * - Soft blue Fresnel atmospheric rim shader
  */
-export function createTacticalGlobe(): TacticalGlobe {
+export function createTacticalGlobe(maxAnisotropy = 8): TacticalGlobe {
   const earthGroup = new THREE.Group();
   earthGroup.name = 'earth-ecef-group';
 
-  const earthTexture = createProceduralEarthTexture();
+  const vectorData = buildNaturalEarthVectorData();
+  const earthTexture = createProceduralEarthTexture(vectorData, maxAnisotropy);
 
-  // 1. Tactical Earth sphere with procedural continent fill texture
-  const sphereGeo = new THREE.SphereGeometry(EARTH_SCENE_RADIUS, 72, 48);
+  // 1. Tactical Earth sphere with high-res 4096x2048 Natural Earth 50m land-fill texture
+  const sphereGeo = new THREE.SphereGeometry(EARTH_SCENE_RADIUS, 96, 64);
   const sphereMat = new THREE.MeshPhongMaterial({
     color: 0xffffff,
     map: earthTexture,
     emissive: 0xffffff,
     emissiveMap: earthTexture,
-    emissiveIntensity: 0.68,
+    emissiveIntensity: 0.7,
     specular: 0x10253d,
     shininess: 16,
     polygonOffset: true,
@@ -168,8 +193,8 @@ export function createTacticalGlobe(): TacticalGlobe {
   earthSphere.name = 'earth-surface-sphere';
   earthGroup.add(earthSphere);
 
-  // 2. Faint lat/lon graticule lines (lifted slightly above sphere to prevent z-fighting)
-  const graticuleR = EARTH_SCENE_RADIUS * 1.0018;
+  // 2. Faint lat/lon graticule lines slightly below borders/coastlines (R * 1.0010)
+  const graticuleAltM = EARTH_RADIUS_M * 0.001;
   const minorPositions: number[] = [];
   const majorPositions: number[] = [];
 
@@ -182,9 +207,6 @@ export function createTacticalGlobe(): TacticalGlobe {
     target.push(tmpThree.x, tmpThree.y, tmpThree.z);
   };
 
-  const graticuleAltM = graticuleR / ECI_TO_SCENE_SCALE - EARTH_RADIUS_M;
-
-  // Parallels every 15 degrees (-75..+75)
   for (let lat = -75; lat <= 75; lat += 15) {
     const bucket = lat === 0 ? majorPositions : minorPositions;
     const step = 3;
@@ -194,7 +216,6 @@ export function createTacticalGlobe(): TacticalGlobe {
     }
   }
 
-  // Meridians every 15 degrees (-180..165)
   for (let lon = -180; lon < 180; lon += 15) {
     const bucket = lon === 0 ? majorPositions : minorPositions;
     const step = 3;
@@ -209,7 +230,7 @@ export function createTacticalGlobe(): TacticalGlobe {
   const minorMat = new THREE.LineBasicMaterial({
     color: 0x162d47,
     transparent: true,
-    opacity: 0.22,
+    opacity: 0.2,
     depthWrite: false,
   });
   const minorGrid = new THREE.LineSegments(minorGeo, minorMat);
@@ -221,62 +242,46 @@ export function createTacticalGlobe(): TacticalGlobe {
   const majorMat = new THREE.LineBasicMaterial({
     color: 0x224569,
     transparent: true,
-    opacity: 0.36,
+    opacity: 0.32,
     depthWrite: false,
   });
   const majorGrid = new THREE.LineSegments(majorGeo, majorMat);
   majorGrid.raycast = () => {};
   earthGroup.add(majorGrid);
 
-  // 3. Crisp glowing cyan-slate 3D vector coastlines (with antimeridian unwrapping)
-  const coastAltM = 18_000;
-  const coastPositions: number[] = [];
-  for (const ring of CONTINENT_OUTLINES) {
-    for (let i = 0; i < ring.length - 1; i++) {
-      const [lat1, lon1] = ring[i];
-      const [lat2, rawLon2] = ring[i + 1];
-      let dLon = rawLon2 - lon1;
-      if (dLon > 180) dLon -= 360;
-      else if (dLon < -180) dLon += 360;
+  // 3. Single merged 3D internal country borders (very faint #1d354f at ~35% opacity)
+  const borderGeo = new THREE.BufferGeometry();
+  borderGeo.setAttribute('position', new THREE.BufferAttribute(vectorData.borderPositions, 3));
+  const borderMat = new THREE.LineBasicMaterial({
+    color: 0x1d354f,
+    transparent: true,
+    opacity: 0.35,
+    depthWrite: false,
+  });
+  const borderLines = new THREE.LineSegments(borderGeo, borderMat);
+  borderLines.name = 'earth-country-borders';
+  borderLines.raycast = () => {};
+  earthGroup.add(borderLines);
 
-      const distDeg = Math.hypot(lat2 - lat1, dLon);
-      const subSteps = Math.max(1, Math.ceil(distDeg / 2.5));
-      for (let s = 0; s < subSteps; s++) {
-        const t0 = s / subSteps;
-        const t1 = (s + 1) / subSteps;
-        pushPoint(
-          coastPositions,
-          lat1 + (lat2 - lat1) * t0,
-          normalizeLonDeg(lon1 + dLon * t0),
-          coastAltM,
-        );
-        pushPoint(
-          coastPositions,
-          lat1 + (lat2 - lat1) * t1,
-          normalizeLonDeg(lon1 + dLon * t1),
-          coastAltM,
-        );
-      }
-    }
-  }
-
+  // 4. Single merged 3D Natural Earth 50m coastlines (#386996 at R * 1.0015)
   const coastGeo = new THREE.BufferGeometry();
-  coastGeo.setAttribute('position', new THREE.Float32BufferAttribute(coastPositions, 3));
+  coastGeo.setAttribute('position', new THREE.BufferAttribute(vectorData.coastlinePositions, 3));
   const coastMat = new THREE.LineBasicMaterial({
-    color: 0x2a4d73,
+    color: 0x386996,
     transparent: true,
     opacity: 0.96,
     depthWrite: false,
   });
   const coastLines = new THREE.LineSegments(coastGeo, coastMat);
+  coastLines.name = 'earth-coastlines';
   coastLines.raycast = () => {};
   earthGroup.add(coastLines);
 
-  // Secondary subtle luminous glow pass sharing the same geometry (zero extra vertex data)
+  // Subtle luminous glow accent pass sharing the same geometry (zero extra vertex data)
   const coastGlowMat = new THREE.LineBasicMaterial({
     color: 0x4b8ec2,
     transparent: true,
-    opacity: 0.22,
+    opacity: 0.16,
     blending: THREE.AdditiveBlending,
     depthWrite: false,
   });
@@ -302,7 +307,7 @@ export function createTacticalGlobe(): TacticalGlobe {
   axisLines.raycast = () => {};
   earthGroup.add(axisLines);
 
-  // 4. Soft blue Fresnel atmospheric limb halo (ECI shell around globe)
+  // 5. Soft blue Fresnel atmospheric limb halo (ECI shell around globe)
   const atmoGeo = new THREE.SphereGeometry(EARTH_SCENE_RADIUS * 1.055, 64, 48);
   const atmoMat = new THREE.ShaderMaterial({
     uniforms: {
@@ -372,6 +377,10 @@ export function createTacticalGlobe(): TacticalGlobe {
   innerRim.raycast = () => {};
   earthGroup.add(innerRim);
 
+  const setBordersVisible = (visible: boolean) => {
+    borderLines.visible = visible;
+  };
+
   const update = (simTimeS: number) => {
     earthGroup.rotation.y = earthRotationYRad(simTimeS);
   };
@@ -384,6 +393,8 @@ export function createTacticalGlobe(): TacticalGlobe {
     minorMat.dispose();
     majorGeo.dispose();
     majorMat.dispose();
+    borderGeo.dispose();
+    borderMat.dispose();
     coastGeo.dispose();
     coastMat.dispose();
     coastGlowMat.dispose();
@@ -395,5 +406,5 @@ export function createTacticalGlobe(): TacticalGlobe {
     rimMat.dispose();
   };
 
-  return { earthGroup, earthSphere, atmosphereMesh, update, dispose };
+  return { earthGroup, earthSphere, atmosphereMesh, setBordersVisible, update, dispose };
 }

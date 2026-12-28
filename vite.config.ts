@@ -9,7 +9,15 @@ export default defineConfig({
   build: {
     target: 'es2022',
     sourcemap: true,
-    chunkSizeWarningLimit: 700,
+    chunkSizeWarningLimit: 1200,
+    rollupOptions: {
+      output: {
+        manualChunks: {
+          three: ['three'],
+          'world-atlas': ['world-atlas/countries-50m.json', 'topojson-client'],
+        },
+      },
+    },
   },
   test: {
     environment: 'node',
