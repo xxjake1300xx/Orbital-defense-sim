@@ -10,6 +10,7 @@ import { TrackingRenderer } from './tracking.ts';
 
 export interface RenderVisibilityOptions {
   showOrbits: boolean;
+  showLabels: boolean;
   showCones: boolean;
   showOislMesh: boolean;
   showGroundTruth: boolean;
@@ -37,6 +38,7 @@ export class OrbitalScene {
   public readonly tracking: TrackingRenderer;
 
   private readonly container: HTMLElement;
+  private readonly labelLayer: HTMLDivElement;
   private readonly starfield: THREE.Points;
   private readonly resizeObserver: ResizeObserver;
   private readonly callbacks: SceneInteractionCallbacks;
@@ -57,7 +59,7 @@ export class OrbitalScene {
     this.callbacks = callbacks;
 
     this.scene = new THREE.Scene();
-    this.scene.background = new THREE.Color(0x03070d);
+    this.scene.background = new THREE.Color(0x02050c);
 
     const width = Math.max(container.clientWidth, 1);
     const height = Math.max(container.clientHeight, 1);
@@ -102,7 +104,11 @@ export class OrbitalScene {
     this.scene.add(this.globe.earthGroup);
     this.scene.add(this.globe.atmosphereMesh);
 
-    this.satellites = new SatelliteRenderer();
+    this.labelLayer = document.createElement('div');
+    this.labelLayer.className = 'sat-label-layer';
+    container.appendChild(this.labelLayer);
+
+    this.satellites = new SatelliteRenderer(this.labelLayer);
     this.scene.add(this.satellites.rootGroup);
 
     this.missiles = new MissileRenderer();
@@ -121,8 +127,14 @@ export class OrbitalScene {
   }
 
   private createStarfield(): THREE.Points {
-    const count = 1400;
+    const count = 1800;
     const positions = new Float32Array(count * 3);
+    const colors = new Float32Array(count * 3);
+    const palette = [
+      [0.80, 0.84, 0.89], // #cbd5e1 soft cool white
+      [0.58, 0.77, 0.99], // #93c5fd faint blue star
+      [0.89, 0.91, 0.94], // #e2e8f0 crisp pale white
+    ];
     let seed = 0x51a7f31d;
     const rand = () => {
       seed = (seed * 1664525 + 1013904223) >>> 0;
@@ -132,20 +144,27 @@ export class OrbitalScene {
     for (let i = 0; i < count; i++) {
       const u = rand() * 2 - 1;
       const theta = rand() * Math.PI * 2;
-      const r = 110 + rand() * 80;
+      const r = 110 + rand() * 85;
       const s = Math.sqrt(Math.max(0, 1 - u * u));
       positions[i * 3] = r * s * Math.cos(theta);
       positions[i * 3 + 1] = r * u;
       positions[i * 3 + 2] = r * s * Math.sin(theta);
+
+      const tint = palette[Math.floor(rand() * palette.length)];
+      const brightness = 0.6 + rand() * 0.4;
+      colors[i * 3] = tint[0] * brightness;
+      colors[i * 3 + 1] = tint[1] * brightness;
+      colors[i * 3 + 2] = tint[2] * brightness;
     }
 
     const geo = new THREE.BufferGeometry();
     geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
     const mat = new THREE.PointsMaterial({
-      color: 0xcbd5e1,
-      size: 0.24,
+      size: 0.26,
+      vertexColors: true,
       transparent: true,
-      opacity: 0.48,
+      opacity: 0.56,
       sizeAttenuation: true,
       depthWrite: false,
     });
@@ -221,6 +240,7 @@ export class OrbitalScene {
 
   public applyVisibility(options: RenderVisibilityOptions): void {
     this.satellites.setOrbitsVisible(options.showOrbits);
+    this.satellites.setLabelsVisible(options.showLabels);
     this.satellites.setConesVisible(options.showCones);
     this.missiles.setGroundTruthVisible(options.showGroundTruth);
     this.tracking.setOislVisible(options.showOislMesh);
@@ -245,6 +265,8 @@ export class OrbitalScene {
       engine.constellationVersion,
       this.selectedEntityId,
       this.camera,
+      this.container.clientWidth,
+      this.container.clientHeight,
     );
     this.missiles.update(
       engine.missiles,
@@ -252,6 +274,7 @@ export class OrbitalScene {
       engine.simTimeS,
       this.selectedEntityId,
       this.camera,
+      nowRealMs,
     );
     this.tracking.update(
       engine.satellites,
@@ -277,6 +300,7 @@ export class OrbitalScene {
     this.starfield.geometry.dispose();
     (this.starfield.material as THREE.Material).dispose();
     this.renderer.dispose();
+    this.labelLayer.remove();
     if (this.renderer.domElement.parentNode === this.container) {
       this.container.removeChild(this.renderer.domElement);
     }

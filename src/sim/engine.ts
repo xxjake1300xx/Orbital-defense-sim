@@ -40,8 +40,8 @@ import { generateIrBearingMeasurements } from './sensor.ts';
 import { TrackingManager } from './tracking.ts';
 
 const MAX_ACTIVE_MISSILES = 16;
-const MAX_TRAIL_POINTS = 260;
-const TRAIL_RECORD_INTERVAL_S = 2.0;
+const MAX_TRAIL_POINTS = 640;
+const TRAIL_RECORD_INTERVAL_S = 2.5;
 const IMPACT_PREDICT_INTERVAL_S = 1.0;
 const IMPACT_EVENT_TTL_S = 120;
 

@@ -188,6 +188,144 @@ export function predictBallisticImpact(
 }
 
 /**
+ * Sample the predicted suborbital Keplerian ballistic arc from the missile's current
+ * ECI state to Earth-surface impact (r = R_E), rotated back into the current-epoch
+ * rotating Earth frame so the final vertex aligns exactly with the surface impact
+ * crosshair at `simTimeS` while index 0 starts at `posEci`.
+ *
+ * Zero heap allocations: writes `(x, y, z)` triples into `outFlatEci` and returns the
+ * number of written sample vertices (0 if no valid suborbital intersection exists).
+ */
+export function samplePredictedBallisticArcEci(
+  posEci: Vec3,
+  velEci: Vec3,
+  outFlatEci: Float64Array,
+  sampleCount: number,
+): number {
+  if (sampleCount < 2 || outFlatEci.length < sampleCount * 3) return 0;
+
+  const px = posEci.x;
+  const py = posEci.y;
+  const pz = posEci.z;
+  const vx = velEci.x;
+  const vy = velEci.y;
+  const vz = velEci.z;
+
+  const r = Math.sqrt(px * px + py * py + pz * pz);
+  const v2 = vx * vx + vy * vy + vz * vz;
+  if (r < EARTH_RADIUS_M * 0.9 || v2 < 100) return 0;
+
+  const energy = 0.5 * v2 - MU_EARTH / r;
+  if (energy >= -1e3) return 0;
+
+  const a = -MU_EARTH / (2 * energy);
+  if (a <= 0 || !Number.isFinite(a)) return 0;
+
+  // Angular momentum h = r x v
+  const hx = py * vz - pz * vy;
+  const hy = pz * vx - px * vz;
+  const hz = px * vy - py * vx;
+  const hMag = Math.sqrt(hx * hx + hy * hy + hz * hz);
+  if (hMag < 1e4) return 0;
+
+  // Eccentricity vector e = (v x h) / mu - r / |r|
+  const vxhX = vy * hz - vz * hy;
+  const vxhY = vz * hx - vx * hz;
+  const vxhZ = vx * hy - vy * hx;
+  const invMu = 1 / MU_EARTH;
+  const invR = 1 / r;
+  const ex = vxhX * invMu - px * invR;
+  const ey = vxhY * invMu - py * invR;
+  const ez = vxhZ * invMu - pz * invR;
+  const e = Math.sqrt(ex * ex + ey * ey + ez * ez);
+  if (e < 1e-6 || e >= 0.9999) return 0;
+
+  const p = (hMag * hMag) * invMu;
+  const rPerigee = a * (1 - e);
+  const rApogee = a * (1 + e);
+  if (rPerigee >= EARTH_RADIUS_M || rApogee <= EARTH_RADIUS_M) return 0;
+
+  // Orthonormal perifocal basis (pHat along eccentricity, hHat along h, qHat = hHat x pHat)
+  const invE = 1 / e;
+  const pHatX = ex * invE;
+  const pHatY = ey * invE;
+  const pHatZ = ez * invE;
+
+  const invH = 1 / hMag;
+  const hHatX = hx * invH;
+  const hHatY = hy * invH;
+  const hHatZ = hz * invH;
+
+  let qHatX = hHatY * pHatZ - hHatZ * pHatY;
+  let qHatY = hHatZ * pHatX - hHatX * pHatZ;
+  let qHatZ = hHatX * pHatY - hHatY * pHatX;
+  const qLen = Math.sqrt(qHatX * qHatX + qHatY * qHatY + qHatZ * qHatZ);
+  if (qLen < 1e-9) return 0;
+  qHatX /= qLen;
+  qHatY /= qLen;
+  qHatZ /= qLen;
+
+  // Current true anomaly nuNow in [0, 2*pi)
+  const cosNuNow = clamp((px * pHatX + py * pHatY + pz * pHatZ) * invR, -1, 1);
+  const sinNuNow = clamp((px * qHatX + py * qHatY + pz * qHatZ) * invR, -1, 1);
+  let nuNow = Math.atan2(sinNuNow, cosNuNow);
+  if (nuNow < 0) nuNow += 2 * Math.PI;
+
+  // Descending Earth-surface intersection occurs at nuImp in (pi, 2*pi)
+  const cosNuImp = clamp((p / EARTH_RADIUS_M - 1) * invE, -1, 1);
+  const nuImp = 2 * Math.PI - Math.acos(cosNuImp);
+  if (nuNow >= nuImp && r <= EARTH_RADIUS_M + 1000) return 0;
+
+  const nuSpan = nuImp - nuNow;
+  if (!Number.isFinite(nuSpan) || nuSpan <= 1e-5) return 0;
+
+  const sqrtOneMinusE2 = Math.sqrt(1 - e * e);
+  const meanMotion = Math.sqrt(MU_EARTH / (a * a * a));
+
+  const cosENow = clamp((e + Math.cos(nuNow)) / (1 + e * Math.cos(nuNow)), -1, 1);
+  const sinENow = (sqrtOneMinusE2 * Math.sin(nuNow)) / (1 + e * Math.cos(nuNow));
+  let eNow = Math.atan2(sinENow, cosENow);
+  if (eNow < 0) eNow += 2 * Math.PI;
+  const mNow = eNow - e * Math.sin(eNow);
+
+  const invSteps = 1 / (sampleCount - 1);
+  for (let i = 0; i < sampleCount; i++) {
+    const nu = nuNow + nuSpan * (i * invSteps);
+    const cosNu = Math.cos(nu);
+    const sinNu = Math.sin(nu);
+    const denom = 1 + e * cosNu;
+
+    let dt = 0;
+    if (i > 0) {
+      const cosE = clamp((e + cosNu) / denom, -1, 1);
+      const sinE = (sqrtOneMinusE2 * sinNu) / denom;
+      let E = Math.atan2(sinE, cosE);
+      if (E < 0) E += 2 * Math.PI;
+      const mNu = E - e * Math.sin(E);
+      let dM = mNu - mNow;
+      if (dM < 0) dM += 2 * Math.PI;
+      dt = dM / meanMotion;
+    }
+
+    const rNu = i === sampleCount - 1 ? EARTH_RADIUS_M : p / denom;
+    const rxEci = rNu * (cosNu * pHatX + sinNu * qHatX);
+    const ryEci = rNu * (cosNu * pHatY + sinNu * qHatY);
+    const rzEci = rNu * (cosNu * pHatZ + sinNu * qHatZ);
+
+    // Rotate by -OMEGA_EARTH * dt about +Z to align with current-epoch Earth surface
+    const angle = -OMEGA_EARTH * dt;
+    const c = Math.cos(angle);
+    const s = Math.sin(angle);
+    const off = i * 3;
+    outFlatEci[off] = c * rxEci - s * ryEci;
+    outFlatEci[off + 1] = s * rxEci + c * ryEci;
+    outFlatEci[off + 2] = rzEci;
+  }
+
+  return sampleCount;
+}
+
+/**
  * Compute instantaneous missile acceleration in ECI [m/s^2]:
  * - Newtonian gravity a = -mu * r / |r|^3
  * - Boost thrust with gravity-turn pitch profile (60-110 s)
@@ -234,7 +372,7 @@ export function computeMissileAcceleration(
     }
   }
 
-  // 3. Boost thrust with smooth gravity-turn pitch profile
+  // 3. Boost thrust with closed-loop velocity-angle gravity turn
   if (isBoosting) {
     const tau = clamp(elapsedS / missile.boostDurationS, 0, 1);
 
@@ -250,28 +388,68 @@ export function computeMissileAcceleration(
     let drX = az.x - dotUpAz * upX;
     let drY = az.y - dotUpAz * upY;
     let drZ = az.z - dotUpAz * upZ;
-    const drLen = Math.sqrt(drX * drX + drY * drY + drZ * drZ);
-    if (drLen > 1e-9) {
-      drX /= drLen;
-      drY /= drLen;
-      drZ /= drLen;
+    let drLen = Math.sqrt(drX * drX + drY * drY + drZ * drZ);
+    if (drLen <= 1e-9) {
+      // Fallback to normalized East tangent (-upY, upX, 0) or (1, 0, 0)
+      drX = -upY;
+      drY = upX;
+      drZ = 0;
+      drLen = Math.sqrt(drX * drX + drY * drY);
+      if (drLen <= 1e-9) {
+        drX = 1;
+        drY = 0;
+        drZ = 0;
+        drLen = 1;
+      }
     }
+    drX /= drLen;
+    drY /= drLen;
+    drZ /= drLen;
 
-    // Gravity-turn pitch angle gamma (above local horizon):
-    // Vertical rise during first 8% of burn, then smooth convex pitch-over to burnout gamma
+    // Local cross-track unit vector c = up x dr
+    const cx = upY * drZ - upZ * drY;
+    const cy = upZ * drX - upX * drZ;
+    const cz = upX * drY - upY * drX;
+
+    // Brief vertical pad clearance (first 5% of burn), then closed-loop gravity turn
+    // guiding velocity flight-path angle gamma smoothly down to burnoutFlightPathRad
     let pitchRad = Math.PI * 0.5;
-    if (tau > 0.08) {
-      const s = (tau - 0.08) / 0.92;
-      // Smooth gravity turn curve (fast early pitchover through lower atmosphere, settling to gamma_bo)
-      const turnProg = Math.pow(s, 0.72);
-      pitchRad = Math.PI * 0.5 * (1 - turnProg) + missile.burnoutFlightPathRad * turnProg;
+    let crossBias = 0;
+    if (tau > 0.05) {
+      const s = (tau - 0.05) / 0.95;
+      const pitchProg = Math.min(1, s / 0.72);
+      const smoothProg = 1 - Math.pow(1 - pitchProg, 2.2);
+      const gammaRef =
+        82 * DEG_TO_RAD * (1 - smoothProg) + missile.burnoutFlightPathRad * smoothProg;
+
+      const vr = vel.x * upX + vel.y * upY + vel.z * upZ;
+      const vdEci = vel.x * drX + vel.y * drY + vel.z * drZ;
+      const vRelX = vel.x + OMEGA_EARTH * pos.y;
+      const vRelY = vel.y - OMEGA_EARTH * pos.x;
+      const vRelZ = vel.z;
+      const vdRel = vRelX * drX + vRelY * drY + vRelZ * drZ;
+      // Blend smoothly from Earth-relative to inertial downrange speed so westward/eastward launches both converge cleanly
+      const wEci = clamp((s - 0.05) / 0.25, 0, 1);
+      const vdEff = vdRel * (1 - wEci) + vdEci * wEci;
+      const gammaCurr = Math.atan2(vr, Math.max(vdEff, 50));
+      pitchRad = clamp(
+        gammaRef + 2.4 * (gammaRef - gammaCurr),
+        4 * DEG_TO_RAD,
+        Math.PI * 0.5,
+      );
+
+      if (s > 0.15) {
+        const vc = vel.x * cx + vel.y * cy + vel.z * cz;
+        const vMag = Math.max(lengthVec3(vel), 500);
+        crossBias = clamp((-vc / vMag) * 1.5, -0.2, 0.2);
+      }
     }
 
     const sinP = Math.sin(pitchRad);
     const cosP = Math.cos(pitchRad);
-    let tx = sinP * upX + cosP * drX;
-    let ty = sinP * upY + cosP * drY;
-    let tz = sinP * upZ + cosP * drZ;
+    let tx = sinP * upX + cosP * drX + crossBias * cx;
+    let ty = sinP * upY + cosP * drY + crossBias * cy;
+    let tz = sinP * upZ + cosP * drZ + crossBias * cz;
 
     // Realistic solid-booster stage burnout g-limit (~12g max)
     const rawAccel = missile.thrustN / mass;
@@ -315,8 +493,8 @@ function calibrateThrustForRange(
   const sinHalf = Math.sin(theta * 0.5);
   // Minimum-energy burnout speed for target great-circle angle
   const targetSpeedBo = Math.sqrt((MU_EARTH / EARTH_RADIUS_M) * ((2 * sinHalf) / (1 + sinHalf)));
-  // Compensate slightly (~1.2%) for terminal reentry drag below 100 km
-  const vacuumTargetRangeM = desiredRangeM * 1.012;
+  // Compensate slightly (~0.4%) for terminal reentry drag below 100 km
+  const vacuumTargetRangeM = desiredRangeM * 1.004;
 
   // Fast coarse boost rollout evaluator returning burnout speed & predicted range
   const evaluateThrust = (thrustN: number): { rangeM: number; apogeeM: number; speedMps: number } => {
@@ -350,7 +528,7 @@ function calibrateThrustForRange(
 
     if (!pred) {
       return {
-        rangeM: speedMps > targetSpeedBo ? 20_000_000 : 0,
+        rangeM: speedMps > targetSpeedBo || energy >= -1e3 ? 20_000_000 : 0,
         apogeeM,
         speedMps,
       };
@@ -370,7 +548,7 @@ function calibrateThrustForRange(
   let high = 3_800_000;
   let bestThrust = 850_000;
 
-  for (let iter = 0; iter < 14; iter++) {
+  for (let iter = 0; iter < 18; iter++) {
     const mid = 0.5 * (low + high);
     const res = evaluateThrust(mid);
     bestThrust = mid;
@@ -411,17 +589,20 @@ export function createBallisticMissile(
     1_500_000,
     11_000_000,
   );
-  const theta = rangeM / EARTH_RADIUS_M;
 
   // Realistic boost duration 60..110 s scaled by range
-  const defaultBoostS = clamp(62 + ((rangeM - 2_000_000) / 7_000_000) * 46, 60, 110);
+  const defaultBoostS = clamp(64 + ((rangeM - 2_500_000) / 6_000_000) * 42, 60, 110);
   const boostDurationS = clamp(options.boostDurationS ?? defaultBoostS, 60, 110);
 
-  // Optimal burnout flight path angle slightly lofted for clean orbital sensor geometry
-  const burnoutFlightPathRad = clamp(Math.PI * 0.25 - theta * 0.23, 22 * DEG_TO_RAD, 44 * DEG_TO_RAD);
+  // Realistic gravity-turn burnout flight-path angle (23-33 deg above local horizontal)
+  const burnoutFlightPathRad = clamp(
+    (33 - ((rangeM - 2_500_000) / 6_000_000) * 9) * DEG_TO_RAD,
+    22 * DEG_TO_RAD,
+    36 * DEG_TO_RAD,
+  );
 
   // Estimate flight time for Earth-rotation lead correction on launch azimuth
-  const estFlightS = 550 + (rangeM / 9_000_000) * 1250;
+  const estFlightS = 500 + (rangeM / 9_000_000) * 1350;
   const rLaunchEci = llaToEci(launchLla, simTimeS);
   const rTargetFutureEci = llaToEci(targetLla, simTimeS + estFlightS);
 
@@ -670,7 +851,7 @@ export function generateClickLaunchOptions(
   enableManeuver: boolean,
   enableDecoys: boolean,
 ): MissileLaunchOptions {
-  const targetRangeM = rng.range(2_200_000, 8_800_000);
+  const targetRangeM = rng.range(2_500_000, 8_500_000);
   const azimuthRad = rng.range(0, Math.PI * 2);
   const target = destinationPointLla(launchLatDeg, launchLonDeg, azimuthRad, targetRangeM);
 

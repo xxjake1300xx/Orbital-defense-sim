@@ -1,4 +1,5 @@
 import './ui/styles.css';
+import { DEFAULT_TIME_DILATION } from './sim/constants.ts';
 import { SimulationEngine } from './sim/engine.ts';
 import { OrbitalScene } from './render/scene.ts';
 import { TacticalHud } from './ui/hud.ts';
@@ -12,7 +13,7 @@ function bootstrap(): void {
 
   const engine = new SimulationEngine();
   let isPlaying = true;
-  let timeScale = 1.0;
+  let timeScale = DEFAULT_TIME_DILATION;
 
   let hud!: TacticalHud;
 
@@ -66,6 +67,8 @@ function bootstrap(): void {
       scene.setSelectedEntityId(selection ? selection.id : null);
     },
   });
+
+  scene.applyVisibility(hud.getVisibility());
 
   // Keyboard shortcuts: Escape exits Click-to-Launch or clears selection; Space toggles Play/Pause
   window.addEventListener('keydown', (ev) => {

@@ -1,4 +1,5 @@
 import {
+  DEFAULT_TIME_DILATION,
   MAX_ALTITUDE_KM,
   MAX_SATELLITE_COUNT,
   MAX_TIME_DILATION,
@@ -99,7 +100,8 @@ export class TacticalHud {
 
   private readonly visibility: RenderVisibilityOptions = {
     showOrbits: true,
-    showCones: false,
+    showLabels: true,
+    showCones: true,
     showOislMesh: true,
     showGroundTruth: true,
     showUncertaintySpheres: true,
@@ -152,10 +154,10 @@ export class TacticalHud {
               min="${MIN_TIME_DILATION}"
               max="${MAX_TIME_DILATION}"
               step="0.1"
-              value="1"
+              value="${DEFAULT_TIME_DILATION}"
               aria-label="Time Dilation"
             />
-            <label id="label-time-scale" for="slider-time-scale">1.0x</label>
+            <label id="label-time-scale" for="slider-time-scale">${DEFAULT_TIME_DILATION.toFixed(1)}x</label>
           </div>
         </div>
       </header>
@@ -219,8 +221,12 @@ export class TacticalHud {
               <input id="toggle-orbits" type="checkbox" checked />
             </label>
             <label class="hud-toggle-row">
-              <span>Sensor Cones</span>
-              <input id="toggle-cones" type="checkbox" />
+              <span>Satellite Labels</span>
+              <input id="toggle-labels" type="checkbox" checked />
+            </label>
+            <label class="hud-toggle-row">
+              <span>Sensor Footprints</span>
+              <input id="toggle-cones" type="checkbox" checked />
             </label>
             <label class="hud-toggle-row">
               <span>OISL Laser Mesh</span>
@@ -313,6 +319,7 @@ export class TacticalHud {
     const altSlider = root.querySelector<HTMLInputElement>('#slider-altitude')!;
 
     const toggleOrbits = root.querySelector<HTMLInputElement>('#toggle-orbits')!;
+    const toggleLabels = root.querySelector<HTMLInputElement>('#toggle-labels')!;
     const toggleCones = root.querySelector<HTMLInputElement>('#toggle-cones')!;
     const toggleOisl = root.querySelector<HTMLInputElement>('#toggle-oisl')!;
     const toggleTruth = root.querySelector<HTMLInputElement>('#toggle-ground-truth')!;
@@ -383,6 +390,10 @@ export class TacticalHud {
       this.visibility.showOrbits = toggleOrbits.checked;
       emitVis();
     });
+    toggleLabels.addEventListener('change', () => {
+      this.visibility.showLabels = toggleLabels.checked;
+      emitVis();
+    });
     toggleCones.addEventListener('change', () => {
       this.visibility.showCones = toggleCones.checked;
       emitVis();
@@ -451,6 +462,10 @@ export class TacticalHud {
 
   public isClickToLaunchActive(): boolean {
     return this.clickLaunchActive;
+  }
+
+  public getVisibility(): RenderVisibilityOptions {
+    return { ...this.visibility };
   }
 
   public setPlaying(isPlaying: boolean): void {
@@ -776,7 +791,7 @@ export class TacticalHud {
     this.setFieldText('ekf-err', metrics ? formatMeters(metrics.positionErrorM) : 'NO LOCK');
     this.setFieldClass('ekf-err', `telemetry-v ${metrics ? errClass : ''}`);
     this.setFieldText('ekf-sigma', track ? formatMeters(track.sigmaPositionM) : '—');
-    this.setFieldClass('ekf-sigma', `telemetry-v ${track ? 'emerald' : ''}`);
+    this.setFieldClass('ekf-sigma', `telemetry-v ${track ? 'amber' : ''}`);
     this.setFieldText('impact', impactStr);
 
     const obsList = track ? track.observerIds : [];

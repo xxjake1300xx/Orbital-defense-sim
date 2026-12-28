@@ -62,6 +62,7 @@ export const DEFAULT_OISL_RELAY_MS = 2.0; // optical-electrical-optical switchin
 export const DEFAULT_SENSOR_UPDATE_INTERVAL_S = 0.25; // 4 Hz stereo IR focal-plane cadence
 
 /** Simulation bounds for UI sliders. */
+export const DEFAULT_TIME_DILATION = 10;
 export const MIN_TIME_DILATION = 0.1;
 export const MAX_TIME_DILATION = 50;
 export const MIN_SATELLITE_COUNT = 6;
