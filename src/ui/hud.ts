@@ -62,6 +62,60 @@ function escapeHtml(text: string): string {
     .replaceAll('"', '&quot;');
 }
 
+function getTrackTintIndex(trackId: string): number {
+  const parsed = parseInt(trackId.slice(4), 10);
+  if (!Number.isFinite(parsed)) return 0;
+  return (((parsed - 1) % 4) + 4) % 4;
+}
+
+function compactPhaseTag(
+  missile: MissileGroundTruth | undefined,
+  track: TrackBelief | undefined,
+  showGroundTruth: boolean,
+): string {
+  if (!track) return 'UNTRK';
+  if (showGroundTruth && missile) {
+    if (missile.isDecoy) return 'DCY';
+    switch (missile.phase) {
+      case 'BOOST':
+        return 'BST';
+      case 'MIDCOURSE':
+        return 'MID';
+      case 'MANEUVER':
+        return 'MNV';
+      case 'REENTRY':
+        return 'RNT';
+      default:
+        return 'TRK';
+    }
+  }
+  switch (track.status) {
+    case 'CONVERGED':
+      return 'CNV';
+    case 'COASTING':
+      return 'CST';
+    default:
+      return 'TRK';
+  }
+}
+
+interface ThreatChipRefs {
+  btn: HTMLButtonElement;
+  idEl: HTMLSpanElement;
+  phaseEl: HTMLSpanElement;
+  lastIdText: string;
+  lastPhaseText: string;
+  lastClass: string;
+  trackId: string | null;
+  missileId: string | null;
+}
+
+interface ActiveThreatEntry {
+  key: string;
+  missile: MissileGroundTruth | undefined;
+  track: TrackBelief | undefined;
+}
+
 /**
  * Glass Box Tactical HUD:
  * - Top bar: clock, active threats, tracked threats, OISL links, FPS, playback & launch controls
@@ -85,22 +139,29 @@ export class TacticalHud {
   private readonly timeSlider: HTMLInputElement;
   private readonly satCountVal: HTMLElement;
   private readonly altVal: HTMLElement;
+  private readonly switcherEl: HTMLElement;
+  private readonly switcherEmptyEl: HTMLElement;
+  private readonly switcherCountEl: HTMLElement;
   private readonly inspectorBodyEl: HTMLElement;
   private readonly commsFeedEl: HTMLElement;
   private readonly commsCountEl: HTMLElement;
+  private readonly commsFilterAllBtn: HTMLButtonElement;
+  private readonly commsFilterSelectedBtn: HTMLButtonElement;
 
   private clickLaunchActive = false;
   private selected: SelectedEntityRef = null;
-  private lastRenderedLogId: string | null = null;
-  private lastRenderedLogCount = -1;
+  private commsFilter: 'ALL' | 'SELECTED' = 'ALL';
+  private lastCommsCacheKey = '';
   private inspectorTemplateKey = '';
   private inspectorAuxKey = '';
   private readonly inspectorFields = new Map<string, HTMLElement>();
+  private readonly threatChipPool = new Map<string, ThreatChipRefs>();
   private latestEngine: SimulationEngine | null = null;
 
   private readonly visibility: RenderVisibilityOptions = {
     showOrbits: true,
     showLabels: true,
+    showThreatLabels: true,
     showCones: true,
     showBorders: true,
     showOislMesh: true,
@@ -226,6 +287,10 @@ export class TacticalHud {
               <input id="toggle-labels" type="checkbox" checked />
             </label>
             <label class="hud-toggle-row">
+              <span>Threat Labels</span>
+              <input id="toggle-threat-labels" type="checkbox" checked />
+            </label>
+            <label class="hud-toggle-row">
               <span>Sensor Footprints</span>
               <input id="toggle-cones" type="checkbox" checked />
             </label>
@@ -277,15 +342,31 @@ export class TacticalHud {
         <div class="hud-drawer-body">
           <section class="hud-section">
             <div class="hud-section-label">
+              <span>Active Threats</span>
+              <span id="switcher-count">0</span>
+            </div>
+            <div id="threat-switcher" class="threat-switcher" role="group" aria-label="Active Threats Switcher">
+              <span id="switcher-empty" class="switcher-empty">NO ACTIVE THREATS</span>
+            </div>
+          </section>
+
+          <section class="hud-section">
+            <div class="hud-section-label">
               <span>Telemetry Inspector</span>
             </div>
             <div id="inspector-body"></div>
           </section>
 
           <section class="hud-section">
-            <div class="hud-section-label">
+            <div class="hud-section-label comms-header-row">
               <span>OISL Comms Feed</span>
-              <span id="comms-count">0</span>
+              <div class="comms-header-right">
+                <div class="comms-filter-pill" role="group" aria-label="Comms Feed Filter">
+                  <button id="btn-comms-all" class="comms-filter-btn active" type="button">ALL</button>
+                  <button id="btn-comms-selected" class="comms-filter-btn" type="button">SELECTED</button>
+                </div>
+                <span id="comms-count">0</span>
+              </div>
             </div>
             <div id="comms-feed" class="comms-feed" role="log" aria-live="polite"></div>
           </section>
@@ -311,9 +392,14 @@ export class TacticalHud {
     this.timeSlider = root.querySelector<HTMLInputElement>('#slider-time-scale')!;
     this.satCountVal = root.querySelector('#val-sat-count')!;
     this.altVal = root.querySelector('#val-altitude')!;
+    this.switcherEl = root.querySelector('#threat-switcher')!;
+    this.switcherEmptyEl = root.querySelector('#switcher-empty')!;
+    this.switcherCountEl = root.querySelector('#switcher-count')!;
     this.inspectorBodyEl = root.querySelector('#inspector-body')!;
     this.commsFeedEl = root.querySelector('#comms-feed')!;
     this.commsCountEl = root.querySelector('#comms-count')!;
+    this.commsFilterAllBtn = root.querySelector('#btn-comms-all')!;
+    this.commsFilterSelectedBtn = root.querySelector('#btn-comms-selected')!;
 
     this.bindControls(root, engine);
   }
@@ -325,6 +411,7 @@ export class TacticalHud {
 
     const toggleOrbits = root.querySelector<HTMLInputElement>('#toggle-orbits')!;
     const toggleLabels = root.querySelector<HTMLInputElement>('#toggle-labels')!;
+    const toggleThreatLabels = root.querySelector<HTMLInputElement>('#toggle-threat-labels')!;
     const toggleCones = root.querySelector<HTMLInputElement>('#toggle-cones')!;
     const toggleBorders = root.querySelector<HTMLInputElement>('#toggle-borders')!;
     const toggleOisl = root.querySelector<HTMLInputElement>('#toggle-oisl')!;
@@ -400,6 +487,10 @@ export class TacticalHud {
       this.visibility.showLabels = toggleLabels.checked;
       emitVis();
     });
+    toggleThreatLabels.addEventListener('change', () => {
+      this.visibility.showThreatLabels = toggleThreatLabels.checked;
+      emitVis();
+    });
     toggleCones.addEventListener('change', () => {
       this.visibility.showCones = toggleCones.checked;
       emitVis();
@@ -415,6 +506,20 @@ export class TacticalHud {
     toggleTruth.addEventListener('change', () => {
       this.visibility.showGroundTruth = toggleTruth.checked;
       emitVis();
+      if (!this.visibility.showGroundTruth && this.selected?.type === 'missile') {
+        const trk = engine.tracking.getTrackByCorrelationId(this.selected.id);
+        if (trk) {
+          this.selected = { type: 'track', id: trk.trackId };
+          this.callbacks.onSelectEntity(this.selected);
+        } else {
+          this.selected = null;
+          this.callbacks.onSelectEntity(null);
+        }
+      }
+      this.lastCommsCacheKey = '';
+      this.renderThreatSwitcher(engine);
+      this.renderInspector(engine);
+      this.renderCommsLog(engine);
     });
     toggleUncertainty.addEventListener('change', () => {
       this.visibility.showUncertaintySpheres = toggleUncertainty.checked;
@@ -432,6 +537,49 @@ export class TacticalHud {
       this.callbacks.onToggleDecoys(toggleDecoys.checked),
     );
 
+    // Event delegation for Active Threats Switcher chips (in-place DOM pool, never drops clicks)
+    this.switcherEl.addEventListener('click', (ev) => {
+      const btn = (ev.target as HTMLElement).closest<HTMLButtonElement>('[data-threat-key]');
+      if (!btn) return;
+      const key = btn.dataset.threatKey;
+      if (!key) return;
+      const refs = this.threatChipPool.get(key);
+      if (!refs) return;
+
+      const isAlreadySelected =
+        this.selected !== null &&
+        ((refs.trackId !== null && this.selected.id === refs.trackId) ||
+          (refs.missileId !== null && this.selected.id === refs.missileId));
+
+      if (isAlreadySelected) {
+        this.selected = null;
+        this.callbacks.onSelectEntity(null);
+      } else {
+        this.selected = refs.trackId
+          ? { type: 'track', id: refs.trackId }
+          : { type: 'missile', id: refs.missileId! };
+        this.callbacks.onSelectEntity(this.selected);
+      }
+
+      if (this.latestEngine) {
+        this.renderThreatSwitcher(this.latestEngine);
+        this.renderInspector(this.latestEngine);
+        this.renderCommsLog(this.latestEngine);
+      }
+    });
+
+    // OISL Comms Feed filter pill (ALL | SELECTED)
+    const setCommsFilter = (mode: 'ALL' | 'SELECTED') => {
+      if (this.commsFilter === mode) return;
+      this.commsFilter = mode;
+      this.commsFilterAllBtn.classList.toggle('active', mode === 'ALL');
+      this.commsFilterSelectedBtn.classList.toggle('active', mode === 'SELECTED');
+      this.lastCommsCacheKey = '';
+      if (this.latestEngine) this.renderCommsLog(this.latestEngine);
+    };
+    this.commsFilterAllBtn.addEventListener('click', () => setCommsFilter('ALL'));
+    this.commsFilterSelectedBtn.addEventListener('click', () => setCommsFilter('SELECTED'));
+
     // Event delegation for clickable entity chips inside inspector
     this.inspectorBodyEl.addEventListener('click', (ev) => {
       const target = (ev.target as HTMLElement).closest<HTMLElement>('[data-select-type]');
@@ -440,13 +588,21 @@ export class TacticalHud {
         const id = target.dataset.selectId!;
         this.setSelectedEntity({ type, id });
         this.callbacks.onSelectEntity({ type, id });
-        if (this.latestEngine) this.renderInspector(this.latestEngine);
+        if (this.latestEngine) {
+          this.renderThreatSwitcher(this.latestEngine);
+          this.renderInspector(this.latestEngine);
+          this.renderCommsLog(this.latestEngine);
+        }
         return;
       }
       if ((ev.target as HTMLElement).closest('#btn-clear-inspector')) {
         this.setSelectedEntity(null);
         this.callbacks.onSelectEntity(null);
-        if (this.latestEngine) this.renderInspector(this.latestEngine);
+        if (this.latestEngine) {
+          this.renderThreatSwitcher(this.latestEngine);
+          this.renderInspector(this.latestEngine);
+          this.renderCommsLog(this.latestEngine);
+        }
       }
     });
 
@@ -458,7 +614,11 @@ export class TacticalHud {
       const selectId = row.dataset.logId!;
       this.setSelectedEntity({ type: selectType, id: selectId });
       this.callbacks.onSelectEntity({ type: selectType, id: selectId });
-      if (this.latestEngine) this.renderInspector(this.latestEngine);
+      if (this.latestEngine) {
+        this.renderThreatSwitcher(this.latestEngine);
+        this.renderInspector(this.latestEngine);
+        this.renderCommsLog(this.latestEngine);
+      }
     });
   }
 
@@ -486,8 +646,11 @@ export class TacticalHud {
 
   public setSelectedEntity(selection: SelectedEntityRef): void {
     this.selected = selection;
+    this.lastCommsCacheKey = '';
     if (this.latestEngine) {
+      this.renderThreatSwitcher(this.latestEngine);
       this.renderInspector(this.latestEngine);
+      this.renderCommsLog(this.latestEngine);
     }
   }
 
@@ -499,8 +662,127 @@ export class TacticalHud {
     this.oislLinksEl.textContent = `${engine.oislGraph.links.length}`;
     this.fpsEl.textContent = `${Math.round(fps)}`;
 
+    this.renderThreatSwitcher(engine);
     this.renderInspector(engine);
-    this.renderCommsLog(engine.getCommsLog());
+    this.renderCommsLog(engine);
+  }
+
+  /**
+   * In-place DOM pool updater for the Active Threats Switcher.
+   * Existing <button> nodes are updated in place (never replaced), so clicks are never
+   * dropped even while phase tags and telemetry tick rapidly at 20x-50x time dilation.
+   */
+  private renderThreatSwitcher(engine: SimulationEngine): void {
+    const tracks = engine.getTracks();
+    const trackByCorr = new Map<string, TrackBelief>();
+    for (let i = 0; i < tracks.length; i++) {
+      const trk = tracks[i];
+      if (trk.status !== 'LOST') {
+        trackByCorr.set(trk.correlationId, trk);
+      }
+    }
+
+    const activeItems: ActiveThreatEntry[] = [];
+    const seenKeys = new Set<string>();
+
+    if (this.visibility.showGroundTruth) {
+      for (let i = 0; i < engine.missiles.length; i++) {
+        const m = engine.missiles[i];
+        if (m.phase === 'IMPACTED') continue;
+        const trk = trackByCorr.get(m.id);
+        if (m.isDecoy && !trk) continue;
+        seenKeys.add(m.id);
+        activeItems.push({ key: m.id, missile: m, track: trk });
+      }
+      for (let i = 0; i < tracks.length; i++) {
+        const trk = tracks[i];
+        if (trk.status === 'LOST' || seenKeys.has(trk.correlationId)) continue;
+        seenKeys.add(trk.correlationId);
+        activeItems.push({ key: trk.correlationId, missile: undefined, track: trk });
+      }
+    } else {
+      for (let i = 0; i < tracks.length; i++) {
+        const trk = tracks[i];
+        if (trk.status === 'LOST') continue;
+        seenKeys.add(trk.trackId);
+        activeItems.push({ key: trk.trackId, missile: undefined, track: trk });
+      }
+    }
+
+    this.switcherCountEl.textContent = `${activeItems.length}`;
+    this.switcherEmptyEl.style.display = activeItems.length === 0 ? 'inline' : 'none';
+
+    // Remove DOM buttons for threats that are no longer active
+    for (const [key, refs] of this.threatChipPool.entries()) {
+      if (!seenKeys.has(key)) {
+        refs.btn.remove();
+        this.threatChipPool.delete(key);
+      }
+    }
+
+    // Create or update chips in place
+    for (let i = 0; i < activeItems.length; i++) {
+      const item = activeItems[i];
+      let refs = this.threatChipPool.get(item.key);
+      if (!refs) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'threat-chip';
+        btn.dataset.threatKey = item.key;
+
+        const idEl = document.createElement('span');
+        idEl.className = 'threat-chip-id';
+
+        const dotEl = document.createElement('span');
+        dotEl.className = 'threat-chip-dot';
+        dotEl.textContent = '·';
+
+        const phaseEl = document.createElement('span');
+        phaseEl.className = 'threat-chip-phase';
+
+        btn.append(idEl, dotEl, phaseEl);
+        this.switcherEl.appendChild(btn);
+
+        refs = {
+          btn,
+          idEl,
+          phaseEl,
+          lastIdText: '',
+          lastPhaseText: '',
+          lastClass: 'threat-chip',
+          trackId: null,
+          missileId: null,
+        };
+        this.threatChipPool.set(item.key, refs);
+      }
+
+      refs.trackId = item.track ? item.track.trackId : null;
+      refs.missileId = item.missile ? item.missile.id : null;
+
+      const idText = item.track ? item.track.trackId : item.missile!.id;
+      const phaseText = compactPhaseTag(item.missile, item.track, this.visibility.showGroundTruth);
+
+      const isSelected =
+        this.selected !== null &&
+        ((refs.trackId !== null && this.selected.id === refs.trackId) ||
+          (refs.missileId !== null && this.selected.id === refs.missileId));
+
+      const tintCls = item.track ? `trk-tint-${getTrackTintIndex(item.track.trackId)}` : 'untracked';
+      const nextClass = isSelected ? `threat-chip ${tintCls} selected` : `threat-chip ${tintCls}`;
+
+      if (refs.lastIdText !== idText) {
+        refs.lastIdText = idText;
+        refs.idEl.textContent = idText;
+      }
+      if (refs.lastPhaseText !== phaseText) {
+        refs.lastPhaseText = phaseText;
+        refs.phaseEl.textContent = phaseText;
+      }
+      if (refs.lastClass !== nextClass) {
+        refs.lastClass = nextClass;
+        refs.btn.className = nextClass;
+      }
+    }
   }
 
   private cacheInspectorFields(): void {
@@ -529,34 +811,23 @@ export class TacticalHud {
 
   private renderInspector(engine: SimulationEngine): void {
     if (!this.selected) {
-      const activeMissiles = engine.missiles.filter((m) => m.phase !== 'IMPACTED');
-      const useMissiles = activeMissiles.length > 0;
-      const chipIds = useMissiles
-        ? activeMissiles.slice(0, 6).map((m) => m.id)
-        : engine.satellites.slice(0, 5).map((s) => s.id);
-      const templateKey = `empty:${useMissiles ? 'm' : 's'}:${chipIds.join(',')}`;
+      const chipIds = engine.satellites.slice(0, 5).map((s) => s.id);
+      const templateKey = `empty:s:${chipIds.join(',')}`;
 
       // Only touch DOM when standby chip list changes (preserves click targets cleanly!)
       if (this.inspectorTemplateKey !== templateKey) {
         this.inspectorTemplateKey = templateKey;
         this.inspectorAuxKey = '';
-        const chipsHtml = useMissiles
-          ? chipIds
-              .map(
-                (id) =>
-                  `<button class="entity-chip threat" type="button" data-select-type="missile" data-select-id="${id}">${id}</button>`,
-              )
-              .join('')
-          : chipIds
-              .map(
-                (id) =>
-                  `<button class="entity-chip" type="button" data-select-type="satellite" data-select-id="${id}">${id}</button>`,
-              )
-              .join('');
+        const chipsHtml = chipIds
+          .map(
+            (id) =>
+              `<button class="entity-chip" type="button" data-select-type="satellite" data-select-id="${id}">${id}</button>`,
+          )
+          .join('');
 
         this.inspectorBodyEl.innerHTML = `
           <div class="inspector-empty">
-            Click any satellite, threat, or EKF track on the globe to inspect live telemetry.
+            Click a threat chip above or any entity on the globe to inspect live telemetry.
           </div>
           <div class="chip-list">${chipsHtml}</div>
         `;
@@ -590,7 +861,7 @@ export class TacticalHud {
       }
     }
 
-    if (!missile && !track) {
+    if ((!missile && !track) || (!this.visibility.showGroundTruth && !track)) {
       this.selected = null;
       this.renderInspector(engine);
       return;
@@ -697,7 +968,9 @@ export class TacticalHud {
     track: TrackBelief | undefined,
     engine: SimulationEngine,
   ): void {
-    const titleId = missile ? missile.id : track!.trackId;
+    const showTruth = this.visibility.showGroundTruth;
+    const useTruthMissile = showTruth && missile !== undefined;
+    const titleId = useTruthMissile ? missile!.id : (track?.trackId ?? missile!.id);
     const templateKey = `threat:${titleId}`;
 
     if (this.inspectorTemplateKey !== templateKey) {
@@ -751,31 +1024,33 @@ export class TacticalHud {
       this.cacheInspectorFields();
     }
 
-    const pos = missile
-      ? missile.position
+    const pos = useTruthMissile
+      ? missile!.position
       : { x: track!.state[0], y: track!.state[1], z: track!.state[2] };
-    const vel = missile
-      ? missile.velocity
+    const vel = useTruthMissile
+      ? missile!.velocity
       : { x: track!.state[3], y: track!.state[4], z: track!.state[5] };
 
     const lla = eciToLla(pos, engine.simTimeS);
     const speedKms = lengthVec3(vel) / 1000;
 
-    const phaseLabel = missile
-      ? missile.isDecoy
-        ? `DECOY · ${missile.phase}`
-        : missile.phase
+    const phaseLabel = useTruthMissile
+      ? missile!.isDecoy
+        ? `DECOY · ${missile!.phase}`
+        : missile!.phase
       : track!.status;
     const badgeClass =
-      missile?.phase === 'BOOST' || missile?.phase === 'MANEUVER'
+      useTruthMissile && (missile!.phase === 'BOOST' || missile!.phase === 'MANEUVER')
         ? 'amber'
-        : missile?.isDecoy
+        : useTruthMissile && missile!.isDecoy
           ? 'muted'
           : track?.status === 'CONVERGED'
             ? 'emerald'
-            : 'crimson';
+            : track?.status === 'COASTING'
+              ? 'amber'
+              : 'crimson';
 
-    const metrics = missile ? engine.getTrackAccuracyMetrics(missile.id) : null;
+    const metrics = useTruthMissile ? engine.getTrackAccuracyMetrics(missile!.id) : null;
     const errClass =
       metrics && metrics.positionErrorM < 500
         ? 'emerald'
@@ -783,12 +1058,17 @@ export class TacticalHud {
           ? 'amber'
           : 'crimson';
 
-    const pred = track?.predictedImpact ?? missile?.predictedImpact ?? null;
+    const pred = useTruthMissile
+      ? (track?.predictedImpact ?? missile?.predictedImpact ?? null)
+      : (track?.predictedImpact ?? null);
     const impactStr = pred
       ? `${formatLatLon(pred.latDeg, pred.lonDeg)} (${Math.round(pred.timeToImpactS)}s)`
       : 'COMPUTING...';
 
-    this.setFieldText('title', `${titleId}${track && missile ? ` / ${track.trackId}` : ''}`);
+    this.setFieldText(
+      'title',
+      `${titleId}${track && useTruthMissile ? ` / ${track.trackId}` : ''}`,
+    );
     this.setFieldText('badge', phaseLabel);
     this.setFieldClass('badge', `inspector-badge ${badgeClass}`);
     this.setFieldText('latlon', formatLatLon(lla.latDeg, lla.lonDeg));
@@ -798,8 +1078,11 @@ export class TacticalHud {
       'ecivel',
       `[${(vel.x / 1000).toFixed(2)}, ${(vel.y / 1000).toFixed(2)}, ${(vel.z / 1000).toFixed(2)}]`,
     );
-    this.setFieldText('ekf-err', metrics ? formatMeters(metrics.positionErrorM) : 'NO LOCK');
-    this.setFieldClass('ekf-err', `telemetry-v ${metrics ? errClass : ''}`);
+    this.setFieldText(
+      'ekf-err',
+      showTruth ? (metrics ? formatMeters(metrics.positionErrorM) : 'NO LOCK') : 'HIDDEN',
+    );
+    this.setFieldClass('ekf-err', `telemetry-v ${showTruth && metrics ? errClass : ''}`);
     this.setFieldText('ekf-sigma', track ? formatMeters(track.sigmaPositionM) : '—');
     this.setFieldClass('ekf-sigma', `telemetry-v ${track ? 'amber' : ''}`);
     this.setFieldText('impact', impactStr);
@@ -826,23 +1109,74 @@ export class TacticalHud {
     }
   }
 
-  private renderCommsLog(entries: readonly CommsLogEntry[]): void {
-    const latestId = entries.length > 0 ? entries[entries.length - 1].id : null;
-    if (latestId === this.lastRenderedLogId && entries.length === this.lastRenderedLogCount) {
+  private renderCommsLog(engine: SimulationEngine): void {
+    const allEntries = engine.getCommsLog();
+    let selTrackId: string | null = null;
+    let selCorrId: string | null = null;
+    let selSatId: string | null = null;
+
+    if (this.selected) {
+      if (this.selected.type === 'satellite') {
+        selSatId = this.selected.id;
+      } else if (this.selected.type === 'track') {
+        selTrackId = this.selected.id;
+        selCorrId = engine.tracking.getTrackById(selTrackId)?.correlationId ?? null;
+      } else {
+        selCorrId = this.selected.id;
+        selTrackId = engine.tracking.getTrackByCorrelationId(selCorrId)?.trackId ?? null;
+      }
+    }
+
+    let filtered: readonly CommsLogEntry[];
+    if (this.commsFilter === 'SELECTED') {
+      if (!this.selected) {
+        filtered = [];
+      } else if (selSatId) {
+        filtered = allEntries.filter(
+          (entry) =>
+            entry.sourceSatId === selSatId ||
+            entry.targetSatId === selSatId ||
+            (entry.hops !== undefined && entry.hops.includes(selSatId!)),
+        );
+      } else {
+        filtered = allEntries.filter(
+          (entry) =>
+            (selTrackId !== null && entry.trackId === selTrackId) ||
+            (selCorrId !== null && entry.correlationId === selCorrId),
+        );
+      }
+    } else {
+      filtered = allEntries;
+    }
+
+    const lastEntryId = filtered.length > 0 ? filtered[filtered.length - 1].id : '';
+    const cacheKey = `${this.commsFilter}|${this.visibility.showGroundTruth ? 1 : 0}|${selTrackId ?? ''}|${selCorrId ?? ''}|${selSatId ?? ''}|${filtered.length}|${lastEntryId}`;
+    if (cacheKey === this.lastCommsCacheKey) return;
+    this.lastCommsCacheKey = cacheKey;
+
+    this.commsCountEl.textContent = `${filtered.length}`;
+
+    if (this.commsFilter === 'SELECTED' && !this.selected) {
+      this.commsFeedEl.innerHTML =
+        '<div class="inspector-empty">Select a threat or satellite to filter</div>';
       return;
     }
-    this.lastRenderedLogId = latestId;
-    this.lastRenderedLogCount = entries.length;
-    this.commsCountEl.textContent = `${entries.length}`;
 
-    if (entries.length === 0) {
-      this.commsFeedEl.innerHTML =
-        '<div class="inspector-empty">Mesh standby. Launch a threat to observe OISL routing and EKF lock events.</div>';
+    if (filtered.length === 0) {
+      if (this.commsFilter === 'SELECTED' && this.selected) {
+        const displayId = selTrackId ?? selSatId ?? this.selected.id;
+        this.commsFeedEl.innerHTML = `<div class="inspector-empty">No OISL packets recorded for ${escapeHtml(
+          displayId,
+        )} yet.</div>`;
+      } else {
+        this.commsFeedEl.innerHTML =
+          '<div class="inspector-empty">Mesh standby. Launch a threat to observe OISL routing and EKF lock events.</div>';
+      }
       return;
     }
 
     // Show latest 32 events newest-first so critical detections stay immediately visible at top
-    const recent = entries.slice(-32).reverse();
+    const recent = filtered.slice(-32).reverse();
     this.commsFeedEl.innerHTML = recent
       .map((entry) => {
         const clickAttrs = entry.trackId
@@ -850,10 +1184,23 @@ export class TacticalHud {
           : entry.sourceSatId
             ? `data-log-type="satellite" data-log-id="${entry.sourceSatId}"`
             : '';
+
+        let badgeHtml = '';
+        if (entry.trackId) {
+          const tintIdx = getTrackTintIndex(entry.trackId);
+          badgeHtml = `<span class="comms-trk-badge trk-tint-${tintIdx}">[${escapeHtml(
+            entry.trackId,
+          )}]</span> `;
+        } else if (entry.correlationId && this.visibility.showGroundTruth) {
+          badgeHtml = `<span class="comms-trk-badge untracked">[${escapeHtml(
+            entry.correlationId,
+          )}]</span> `;
+        }
+
         return `
           <div class="comms-entry ${entry.type}" ${clickAttrs}>
             <span class="comms-time">${formatSimClock(entry.simTimeS)}</span>
-            <span class="comms-msg">${escapeHtml(entry.message)}</span>
+            <span class="comms-msg">${badgeHtml}${escapeHtml(entry.message)}</span>
           </div>
         `;
       })

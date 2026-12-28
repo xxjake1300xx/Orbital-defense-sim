@@ -266,10 +266,15 @@ export class SimulationEngine {
           ecef: eciToEcef(m.position, m.impactTimeS),
         });
         if (!m.isDecoy) {
+          const trk = this.tracking.getTrackByCorrelationId(m.id);
           this.tracking.pushLog(
             m.impactTimeS,
             'IMPACT',
-            `${m.id} SURFACE IMPACT (${m.impactLla.latDeg.toFixed(1)}°, ${m.impactLla.lonDeg.toFixed(1)}°)`,
+            `SURFACE IMPACT (${m.impactLla.latDeg.toFixed(1)}°, ${m.impactLla.lonDeg.toFixed(1)}°)`,
+            {
+              trackId: trk?.trackId,
+              correlationId: m.id,
+            },
           );
         }
       }
@@ -288,10 +293,15 @@ export class SimulationEngine {
           `${m.id}-D2`,
         ]);
         spawnedDecoys.push(...decoys);
+        const trk = this.tracking.getTrackByCorrelationId(m.id);
         this.tracking.pushLog(
           this.simTimeS + dtS,
           'DECOY_DEPLOY',
-          `${m.id} SEPARATION DETECTED (+2 OBJECTS)`,
+          `SEPARATION DETECTED (+2 OBJECTS)`,
+          {
+            trackId: trk?.trackId,
+            correlationId: m.id,
+          },
         );
       }
     }

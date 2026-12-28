@@ -6,11 +6,13 @@ import { threeToEci } from './coords.ts';
 import { createTacticalGlobe, type TacticalGlobe } from './globe.ts';
 import { MissileRenderer } from './missiles.ts';
 import { SatelliteRenderer } from './satellites.ts';
+import { ThreatLabelRenderer } from './threatLabels.ts';
 import { TrackingRenderer } from './tracking.ts';
 
 export interface RenderVisibilityOptions {
   showOrbits: boolean;
   showLabels: boolean;
+  showThreatLabels: boolean;
   showCones: boolean;
   showBorders: boolean;
   showOislMesh: boolean;
@@ -35,6 +37,7 @@ export class OrbitalScene {
   public readonly controls: OrbitControls;
   public readonly globe: TacticalGlobe;
   public readonly satellites: SatelliteRenderer;
+  public readonly threatLabels: ThreatLabelRenderer;
   public readonly missiles: MissileRenderer;
   public readonly tracking: TrackingRenderer;
 
@@ -53,6 +56,7 @@ export class OrbitalScene {
   private pointerDownY = 0;
   private clickToLaunchMode = false;
   private selectedEntityId: string | null = null;
+  private showGroundTruth = true;
   private latestSimTimeS = 0;
 
   constructor(container: HTMLElement, callbacks: SceneInteractionCallbacks = {}) {
@@ -111,6 +115,7 @@ export class OrbitalScene {
 
     this.satellites = new SatelliteRenderer(this.labelLayer);
     this.scene.add(this.satellites.rootGroup);
+    this.threatLabels = new ThreatLabelRenderer(this.labelLayer);
 
     this.missiles = new MissileRenderer();
     this.scene.add(this.missiles.eciGroup);
@@ -240,10 +245,12 @@ export class OrbitalScene {
   }
 
   public applyVisibility(options: RenderVisibilityOptions): void {
+    this.showGroundTruth = options.showGroundTruth;
     this.globe.setBordersVisible(options.showBorders);
     this.satellites.setOrbitsVisible(options.showOrbits);
     this.satellites.setLabelsVisible(options.showLabels);
     this.satellites.setConesVisible(options.showCones);
+    this.threatLabels.setVisible(options.showThreatLabels);
     this.missiles.setGroundTruthVisible(options.showGroundTruth);
     this.tracking.setOislVisible(options.showOislMesh);
     this.tracking.setUncertaintySpheresVisible(options.showUncertaintySpheres);
@@ -270,11 +277,16 @@ export class OrbitalScene {
       this.container.clientWidth,
       this.container.clientHeight,
     );
+    const selectedMissileId =
+      this.selectedEntityId !== null
+        ? (engine.tracking.getTrackById(this.selectedEntityId)?.correlationId ??
+          this.selectedEntityId)
+        : null;
     this.missiles.update(
       engine.missiles,
       engine.impactEvents,
       engine.simTimeS,
-      this.selectedEntityId,
+      selectedMissileId,
       this.camera,
       nowRealMs,
     );
@@ -287,6 +299,15 @@ export class OrbitalScene {
       this.camera,
       nowRealMs,
     );
+    this.threatLabels.update(
+      engine.missiles,
+      engine.getTracks(),
+      this.showGroundTruth,
+      this.selectedEntityId,
+      this.camera,
+      this.container.clientWidth,
+      this.container.clientHeight,
+    );
     this.renderer.render(this.scene, this.camera);
   }
 
@@ -297,6 +318,7 @@ export class OrbitalScene {
     this.controls.dispose();
     this.globe.dispose();
     this.satellites.dispose();
+    this.threatLabels.dispose();
     this.missiles.dispose();
     this.tracking.dispose();
     this.starfield.geometry.dispose();

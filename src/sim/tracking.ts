@@ -21,7 +21,7 @@ interface InternalTrackRecord {
   lastImpactPredS: number;
 }
 
-const MAX_COMMS_LOG = 90;
+const MAX_COMMS_LOG = 150;
 const MAX_ACTIVE_PULSES = 48;
 const MAX_TRACK_TRAIL = 220;
 const TRACK_COAST_DROP_S = 45;
@@ -89,7 +89,14 @@ export class TrackingManager {
     simTimeS: number,
     type: CommsEventType,
     message: string,
-    extra?: { sourceSatId?: string; targetSatId?: string; latencyMs?: number; trackId?: string },
+    extra?: {
+      sourceSatId?: string;
+      targetSatId?: string;
+      latencyMs?: number;
+      trackId?: string;
+      correlationId?: string;
+      hops?: readonly string[];
+    },
   ): void {
     this.logSeq++;
     this.commsLog.push({
@@ -101,9 +108,20 @@ export class TrackingManager {
       targetSatId: extra?.targetSatId,
       latencyMs: extra?.latencyMs,
       trackId: extra?.trackId,
+      correlationId: extra?.correlationId,
+      hops: extra?.hops,
     });
     if (this.commsLog.length > MAX_COMMS_LOG) {
       this.commsLog.shift();
+    }
+  }
+
+  private backfillTrackId(correlationId: string, trackId: string): void {
+    for (let i = 0; i < this.commsLog.length; i++) {
+      const entry = this.commsLog[i] as { correlationId?: string; trackId?: string };
+      if (entry.correlationId === correlationId && !entry.trackId) {
+        entry.trackId = trackId;
+      }
     }
   }
 
@@ -222,8 +240,9 @@ export class TrackingManager {
           this.loggedSingleDetect.add(corrId);
           const firstSat = group[0].satelliteId;
           const evType: CommsEventType = isBoost ? 'DETECT_BOOST' : 'DETECT_MIDCOURSE';
-          this.pushLog(simTimeS, evType, `${firstSat} ${evType} [${corrId}]`, {
+          this.pushLog(simTimeS, evType, `${firstSat} ${evType}`, {
             sourceSatId: firstSat,
+            correlationId: corrId,
           });
         }
 
@@ -285,6 +304,7 @@ export class TrackingManager {
           lastImpactPredS: simTimeS - 2.0,
         });
         this.trackListDirty = true;
+        this.backfillTrackId(corrId, trackId);
 
         // Route initial stereo lock packets across OISL mesh
         this.routeTrackPackets(belief, group, oislGraph, simTimeS, 'STEREO_LOCK');
@@ -323,8 +343,12 @@ export class TrackingManager {
         this.pushLog(
           simTimeS,
           'EKF_CONVERGED',
-          `${belief.trackId} EKF_CONVERGED \u03c3=${sigmaRounded}m (${observers.length} SAT)`,
-          { trackId: belief.trackId, sourceSatId: belief.fusionAnchorSatId },
+          `EKF_CONVERGED \u03c3=${sigmaRounded}m (${observers.length} SAT)`,
+          {
+            trackId: belief.trackId,
+            correlationId: belief.correlationId,
+            sourceSatId: belief.fusionAnchorSatId,
+          },
         );
         this.broadcastMultiHopFromAnchor(belief, oislGraph, simTimeS, 'EKF_CONVERGED');
       }
@@ -368,8 +392,10 @@ export class TrackingManager {
             {
               sourceSatId: src,
               targetSatId: anchor,
+              hops: route.hops,
               latencyMs: route.totalLatencyMs,
               trackId: belief.trackId,
+              correlationId: belief.correlationId,
             },
           );
         }
@@ -414,8 +440,10 @@ export class TrackingManager {
         {
           sourceSatId: anchor,
           targetSatId: dest,
+          hops: bestRoute.hops,
           latencyMs: bestRoute.totalLatencyMs,
           trackId: belief.trackId,
+          correlationId: belief.correlationId,
         },
       );
     }

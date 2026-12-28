@@ -238,6 +238,8 @@ export interface CommsLogEntry {
   readonly targetSatId?: string;
   readonly latencyMs?: number;
   readonly trackId?: string;
+  readonly correlationId?: string;
+  readonly hops?: readonly string[];
 }
 
 export interface SimulationConfig {

@@ -20,8 +20,10 @@ function bootstrap(): void {
   const scene = new OrbitalScene(viewportRoot, {
     onGlobeClickLaunch: (latDeg, lonDeg) => {
       const launched = engine.launchFromClick(latDeg, lonDeg);
-      scene.setSelectedEntityId(launched.id);
-      hud.setSelectedEntity({ type: 'missile', id: launched.id });
+      if (hud.getVisibility().showGroundTruth) {
+        scene.setSelectedEntityId(launched.id);
+        hud.setSelectedEntity({ type: 'missile', id: launched.id });
+      }
     },
     onEntitySelect: (entityType, entityId) => {
       if (entityType && entityId) {
@@ -48,8 +50,10 @@ function bootstrap(): void {
     },
     onLaunchRandom: () => {
       const launched = engine.launchRandomMissile();
-      scene.setSelectedEntityId(launched.id);
-      hud.setSelectedEntity({ type: 'missile', id: launched.id });
+      if (hud.getVisibility().showGroundTruth) {
+        scene.setSelectedEntityId(launched.id);
+        hud.setSelectedEntity({ type: 'missile', id: launched.id });
+      }
     },
     onToggleClickLaunch: (enabled) => {
       scene.setClickToLaunchMode(enabled);

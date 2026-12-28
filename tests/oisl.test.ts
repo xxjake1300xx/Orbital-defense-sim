@@ -2,8 +2,11 @@ import { describe, expect, it } from 'vitest';
 import {
   DEFAULT_OISL_RELAY_MS,
   EARTH_RADIUS_M,
+  FIXED_PHYSICS_DT_S,
   SPEED_OF_LIGHT_MPS,
 } from '../src/sim/constants.ts';
+import { resolveWalkerDeltaConfig } from '../src/sim/constellation.ts';
+import { SimulationEngine } from '../src/sim/engine.ts';
 import type { SatelliteState } from '../src/sim/interfaces.ts';
 import {
   buildOislGraph,
@@ -83,5 +86,56 @@ describe('OISL mesh topology & Dijkstra shortest-path routing', () => {
     expect(graph.links).toHaveLength(0);
     expect(findShortestOislRoute(graph, 'SAT-01', 'SAT-02')).toBeNull();
     expect(findShortestOislRoute(graph, 'SAT-01', 'UNKNOWN')).toBeNull();
+  });
+
+  it('tags track-related CommsLogEntry records with trackId, sourceSatId, targetSatId, and hop routes', () => {
+    const engine = new SimulationEngine({
+      seed: 303,
+      walkerDelta: resolveWalkerDeltaConfig(12, 3000, 60),
+    });
+    engine.launchMissile({
+      launchLatDeg: 35,
+      launchLonDeg: 15,
+      targetLatDeg: 50,
+      targetLonDeg: 70,
+    });
+
+    for (let i = 0; i < 240 / FIXED_PHYSICS_DT_S; i++) {
+      engine.stepFixed(FIXED_PHYSICS_DT_S);
+    }
+
+    const log = engine.getCommsLog();
+    expect(log.length).toBeGreaterThan(0);
+
+    const tracks = engine.getTracks();
+    expect(tracks.length).toBeGreaterThanOrEqual(1);
+    const trackId = tracks[0].trackId;
+
+    const stereoEntries = log.filter((e) => e.type === 'STEREO_LOCK');
+    expect(stereoEntries.length).toBeGreaterThan(0);
+    for (const entry of stereoEntries) {
+      expect(entry.trackId).toBe(trackId);
+      expect(entry.sourceSatId).toBeTruthy();
+      expect(entry.targetSatId).toBeTruthy();
+      expect(entry.hops).toBeDefined();
+      expect(entry.hops!.length).toBeGreaterThanOrEqual(2);
+    }
+
+    const fusedEntries = log.filter((e) => e.type === 'TRACK_FUSED');
+    expect(fusedEntries.length).toBeGreaterThan(0);
+    for (const entry of fusedEntries) {
+      expect(entry.trackId).toBe(trackId);
+      expect(entry.sourceSatId).toBeTruthy();
+      expect(entry.targetSatId).toBeTruthy();
+      expect(entry.hops).toBeDefined();
+      expect(entry.hops!.length).toBeGreaterThanOrEqual(2);
+    }
+
+    const convergedEntries = log.filter((e) => e.type === 'EKF_CONVERGED');
+    expect(convergedEntries.length).toBeGreaterThan(0);
+    for (const entry of convergedEntries) {
+      expect(entry.trackId).toBe(trackId);
+      expect(entry.sourceSatId).toBeTruthy();
+    }
   });
 });
